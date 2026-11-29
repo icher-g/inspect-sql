@@ -32,7 +32,7 @@ mvn verify
 - `inspectsql-jdbc`: JDBC wrappers, depending on core.
 - `examples/postgresql`: future runnable PostgreSQL example, depending on JDBC.
 - [First-release design](docs/first-release-design.md): scope, architecture, milestones, and release gates.
-- [First-release user stories](docs/user-stories.md) with acceptance criteria for each milestone.
+- [First-release user stories on GitHub](https://github.com/icher-g/inspect-sql/issues) with acceptance criteria for each milestone.
 
 The first release targets PostgreSQL. Framework integrations, live dashboards, N+1
 detection, percentiles, and SQL rewriting are outside its scope.
