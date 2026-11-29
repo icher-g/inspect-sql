@@ -14,9 +14,31 @@ and can enable concise, rate-limited SLF4J records for notable events.
 
 ## Status
 
-Project skeleton only. Interception, analysis, reporting, and the database example
-are not implemented. The build verifies the module structure and compilation;
-there are no tests yet.
+The core analyzes SQL using a supplied SQM dialect profile. It returns a stable
+pattern ID and a normalized SQM statement for diagnostics and report rendering.
+The analysis fixtures cover PostgreSQL and MySQL. JDBC capture and reporting
+are upcoming milestones.
+
+```java
+var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new));
+var renderers = new Renderers(Map.of(SqlDialectId.POSTGRESQL, PostgresDialect::new));
+var profile = new DialectProfile(SqlDialectId.POSTGRESQL, "18.0");
+var sql = "SELECT * FROM orders WHERE id = 123";
+var analysis = new QueryAnalyzer(profile, parsers).analyze(sql);
+if (analysis instanceof QueryAnalysis.Available available) {
+    new QueryRenderer(renderers).render(available.pattern()).ifPresent(System.out::println);
+}
+```
+
+InspectSQL types are in `io.github.icherg.inspectsql.core.analysis`. Include the
+SQM parser and renderer artifacts for the dialect you supply. See the
+[analysis contract](docs/first-release-design.md#analysis-and-identity) for
+normalization rules and availability limits.
+
+For reports that explicitly allow original SQL, construct the renderer with
+`QueryRenderer.Display.INCLUDE_ORIGINAL` and call `renderOriginal` with the SQL
+from the selected observation. The original text includes its inline literals.
+JDBC bind values are separate from the SQL text.
 
 ## Build
 
@@ -25,6 +47,9 @@ Requires JDK 21 and Maven 3.9 or newer:
 ```shell
 mvn verify
 ```
+
+CI runs the same build for pull requests and pushes to `main`. Each run makes
+Surefire test results and JaCoCo coverage reports available as an artifact.
 
 ## Layout
 

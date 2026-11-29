@@ -10,8 +10,8 @@ relation, or query ID and see its parameterized SQL, SQM-derived structure,
 findings, observed execution statistics, and recent notable events together.
 The same snapshot is available as versioned JSON for automated analysis.
 
-This repository currently contains only Maven modules and package declarations.
-All runtime behavior below is planned, not implemented.
+The first milestone provides a standalone analyzer for SQM dialect profiles. The remaining
+milestones describe the planned JDBC capture, aggregation, and reporting runtime.
 
 ## Scope and decisions
 
@@ -45,9 +45,9 @@ execution observation must survive unsupported SQL, including DDL.
 | `examples/postgresql` | Explicit database setup, schema/seed, workload, final report, and run instructions |
 
 Core must not depend on Spring, a JDBC driver, or a logging implementation.
-Add dependency versions when used and manage them in the parent. Keep SQM AST
-types internal and expose InspectSQL's own report model. Select and pin a
-verified SQM version at milestone 1.
+Add dependency versions when used and manage them in the parent. Analysis and
+collector APIs use SQM statements. Reports expose InspectSQL's own data model.
+The analyzer uses the parser, renderer, model, and JSON APIs from SQM 0.5.1.
 
 ## Data flow and contracts
 
@@ -88,26 +88,50 @@ execution. Do not count internal wrapper delegation twice.
 
 The queue uses a non-waiting offer; a full queue drops the event and increments
 a thread-safe loss counter. This does not promise zero contention or zero
-allocation. Reject oversized SQL for structural analysis before retaining it in
-the queue, while preserving timing/outcome through an analysis-unavailable event.
+allocation. If configured, apply the SQL length policy at capture, before the
+statement is queued for analysis. Preserve execution timing and outcome and log
+the skip reason, source, and input length. A future explicit dump destination may
+capture skipped SQL for investigation. Keep that output separate from routine logs.
 
 ### Analysis and identity
 
-On the worker, parse with explicitly configured PostgreSQL settings, normalize
-literals to placeholders, and compute a deterministic pattern ID from the
-canonical structure. The ID includes the dialect and fingerprint version, with
-structure-affecting dialect settings included in the fingerprint input. Preserve
-identifiers, operators, meaningful hints, and IN-list length. Define existing
-placeholder and comment handling in fixtures before implementing normalization.
-Report formatting, identifier display policy, and rule configuration leave the
-pattern ID stable. Record the analysis revision separately to identify the rules
-and settings that produced the findings. Use the full ID for references and
-allow a short prefix for display and search.
+Select a `DialectProfile` for each source. It carries SQM's `SqlDialectId` and a
+settings key that identifies the registered parsing rules. Register SQM factories
+in the `Parsers` and `Renderers` repositories by dialect ID. The analyzer looks
+up the parser when it needs to parse SQL. The renderer uses the dialect ID on
+the catalog entry to select its renderer. Fixtures exercise PostgreSQL and MySQL.
+
+The ID has the form `dialect:v1:<digest>`. The SHA-256 input includes the
+fingerprint version, dialect, settings key, and sorted SQM JSON representation
+of the normalized statement. Display formatting and diagnostic configuration
+are independent. Use the full ID for references and a short prefix for display
+and search. Check fingerprint fixtures before upgrading SQM and bump the
+fingerprint version if the identity encoding changes.
+
+V1 replaces inline literals with `?` and groups them with existing JDBC `?`
+markers in the same positions. The retained SQM tree distinguishes `$1` from
+`$2`, regardless of how the SQM renderer displays them. SQM decides which input
+its dialect supports. Record gaps in SQM, for example [PostgreSQL hint comments](https://github.com/icher-g/sqm/issues/521).
+The analyzer returns a reason without SQL or exception text when SQM cannot
+parse or normalize the statement.
+
+Keep the normalized SQM statement with its catalog ID. Render that tree with SQM
+on demand. Record the presence of hints during the normalization pass so the
+parameterized view can omit opaque hint text without lexing the rendered SQL.
+If the view withholds SQL or rendering fails, keep the available catalog data.
+Normalized SQL can still reveal identifiers. Configured capture limits apply
+before the analyzer runs.
+
+For structural counts, register the names and node matchers that a feature needs.
+A `StructureCollector` runs them over one SQM visitor pass. For example, a
+`wildcard_projections` counter matches bare and qualified projection stars. A
+report rule can flag a positive count while excluding `COUNT(*)`. Add richer
+findings for locations and relation usage when their consumers are implemented.
 
 Use bounded cache entries keyed by SQL plus analysis configuration. Cache
-unsupported results too, subject to the same bounds. Retain normalized output
-and findings instead of entire ASTs when possible. Raw SQL cache entries require
-an explicit retention limit; they may contain sensitive values.
+unsupported results too, subject to the same bounds. Retain normalized SQM trees
+and findings for catalog entries. Raw SQL cache entries require an explicit
+retention limit because they may contain sensitive values.
 
 For unsupported, oversized, or failed analysis, aggregate timing and outcome by
 DataSource and bounded analysis status. These categories have no pattern ID.
@@ -317,6 +341,7 @@ var reporting = ReportingConfig.builder()
     .maxPatterns(50)
     .sortBy(QuerySort.TOTAL_EXECUTION_TIME)
     .includeNormalizedSql(true)
+    .includeOriginalSql(false)
     .includeStructure(true)
     .minimumFindingSeverity(Severity.INFO)
     .build();
@@ -339,12 +364,15 @@ Expose the following explicit controls:
   patterns without findings. Finding severity filters findings, not query statistics.
 - Inclusion of normalized SQL and structural summaries, both enabled by default
   for configured reports; output-size limits and explicit truncation markers.
+- Opt-in display of the original SQL for an individual observation, including
+  inline values. Capture and retain those samples only when configured and label
+  which execution each sample represents. The core renderer accepts the original
+  text separately from the catalog entry and returns it as supplied.
 - Notable event types, slow threshold, buffer size, and optional logging rate.
   Capture failures in the recent-event buffer by default when its capacity is
   positive. A disabled threshold keeps slow executions out of the buffer.
 - Identifier policy: preserve names by default so the report is useful, or redact
-  consistently across SQL, summaries, and findings. Bind values and raw SQL remain
-  excluded; no unsafe raw-output switch is required for the first release.
+  consistently across SQL, summaries, and findings.
 
 Exclude raw SQL, bind values, database exception messages, comments, unverified
 hint bodies, and sensitive literal evidence from default output. Preserve
@@ -353,6 +381,10 @@ display omits them. If safe SQL rendering fails, keep the available structural
 fields and mark SQL display unavailable. Escape all displayed content in HTML,
 including SQL identifiers, source labels, and diagnostic evidence. Preserved
 identifiers can still contain sensitive names.
+
+Prepared SQL text contains placeholders. Displaying actual JDBC bind values
+requires a separate opt-in capture policy and a per-execution value list. Keep
+that data with the observation when bind capture is added.
 
 Start with one scheduled snapshot destination per runtime. Export the same
 snapshot on demand in another format and configure the event logger independently.
@@ -385,8 +417,9 @@ leave the reactor build green and update the documented behavior.
 - Add only the required parser/model/transform/render dependencies.
 - Create fixtures for literals, prepared placeholders, quoted identifiers,
   comments, hints, IN lists, unsupported syntax, and the three diagnostic rules.
-- Define analysis success/unavailable and safe display output without exposing ASTs.
-- Define the structure summary and prove SQM-based sanitized SQL rendering.
+- Define analysis success/unavailable and keep the normalized SQM statement for
+  registered collectors and report-time rendering.
+- Verify the shared analyzer against PostgreSQL and MySQL profiles.
 - Specify the pattern ID inputs and verify that display and rule settings leave
   the ID stable.
 

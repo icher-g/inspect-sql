@@ -9,5 +9,56 @@
         <relativePath>../pom.xml</relativePath>
     </parent>
     <artifactId>inspectsql-core</artifactId>
-
+    <dependencies>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-core</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-render</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-json</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-postgresql</artifactId>
+            <version>${sqm.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-render-postgresql</artifactId>
+            <version>${sqm.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-mysql</artifactId>
+            <version>${sqm.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-render-mysql</artifactId>
+            <version>${sqm.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
 </project>
