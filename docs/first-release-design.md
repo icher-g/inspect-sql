@@ -1,0 +1,497 @@
+# First end-to-end release
+
+Status: proposed implementation plan. Target: `0.1.0`.
+
+## Outcome
+
+A developer wraps a PostgreSQL DataSource, runs ordinary JDBC code, and opens an
+offline HTML report to explore the workload. They can find a pattern by SQL,
+relation, or query ID and see its parameterized SQL, SQM-derived structure,
+findings, observed execution statistics, and recent notable events together.
+The same snapshot is available as versioned JSON for automated analysis.
+
+This repository currently contains only Maven modules and package declarations.
+All runtime behavior below is planned, not implemented.
+
+## Scope and decisions
+
+- Java 21, Maven, and package prefix `io.github.icherg.inspectsql`.
+- PostgreSQL is the first tested dialect; support is defined by tested SQL and
+  driver versions rather than by a blanket SQM compatibility claim.
+- Explicit DataSource wrapping, with no agent or framework integration.
+- One bounded queue and one background analysis worker initially.
+- Statement and PreparedStatement execution, including batches and failures.
+- Counts, failures, total/min/max/average duration, and known update counts.
+- A bounded query catalog with stable pattern IDs and statistics per runtime,
+  DataSource, and pattern.
+- Initial rules: wildcard projection, explicit Cartesian join, large IN list.
+- A relation inventory and rankings based on observed workload, backed by SQM
+  structure and aggregated execution statistics.
+- Self-contained HTML and JSON snapshots, with optional text summaries and
+  rate-limited SLF4J records for notable events.
+- No bind capture, result-set instrumentation, percentiles, N+1 detection,
+  dashboard, plan collection, query enforcement, or SQL rewriting.
+
+CallableStatement execution, vendor interfaces, generated keys, and multiple
+results need explicit delegation tests and documented observation limits. Basic
+execution observation must survive unsupported SQL, including DDL.
+
+## Module boundaries
+
+| Module | Responsibility |
+| --- | --- |
+| `inspectsql-core` | Configuration, execution events, bounded processing, SQM adapter, query catalog, workload analytics, notable events, snapshots, lifecycle, reporting |
+| `inspectsql-jdbc` | DataSource, connection, and statement wrappers; capture immutable observations and delegate JDBC calls |
+| `examples/postgresql` | Explicit database setup, schema/seed, workload, final report, and run instructions |
+
+Core must not depend on Spring, a JDBC driver, or a logging implementation.
+Add dependency versions when used and manage them in the parent. Keep SQM AST
+types internal and expose InspectSQL's own report model. Select and pin a
+verified SQM version at milestone 1.
+
+## Data flow and contracts
+
+```text
+Application -> wrapped DataSource -> connection/statement -> JDBC driver
+                                      |
+                               execution event
+                                      |
+                             bounded non-waiting offer
+                                      |
+                                  one worker
+                                      |
+                           SQM analysis/cache lookup
+                                      |
+                      query catalog + source statistics
+                              + notable events
+                                      |
+                         joined snapshot -> HTML / JSON
+                         optional concise event logging
+```
+
+### Capture
+
+Measure the delegated execution call with `System.nanoTime()`, publishing an
+event after completion or failure. Preserve the original return value or thrown
+exception. Instrumentation failures must not mask either. Do not broadly swallow
+fatal JVM errors as a way to claim failure isolation.
+
+An event contains SQL where available, DataSource identity, completion time,
+execution kind, elapsed duration, outcome, optional SQLState/vendor code, and update-count
+metadata. Never retain live JDBC objects, Throwable objects, or bind values in
+the event. Capture no database error message by default.
+
+Do not invoke JDBC getters solely to enrich an event if that could change
+behavior or introduce driver calls. Capture counts already returned by methods;
+represent unavailable counts explicitly. Preparing a statement is not an
+execution. Do not count internal wrapper delegation twice.
+
+The queue uses a non-waiting offer; a full queue drops the event and increments
+a thread-safe loss counter. This does not promise zero contention or zero
+allocation. Reject oversized SQL for structural analysis before retaining it in
+the queue, while preserving timing/outcome through an analysis-unavailable event.
+
+### Analysis and identity
+
+On the worker, parse with explicitly configured PostgreSQL settings, normalize
+literals to placeholders, and compute a deterministic pattern ID from the
+canonical structure. The ID includes the dialect and fingerprint version, with
+structure-affecting dialect settings included in the fingerprint input. Preserve
+identifiers, operators, meaningful hints, and IN-list length. Define existing
+placeholder and comment handling in fixtures before implementing normalization.
+Report formatting, identifier display policy, and rule configuration leave the
+pattern ID stable. Record the analysis revision separately to identify the rules
+and settings that produced the findings. Use the full ID for references and
+allow a short prefix for display and search.
+
+Use bounded cache entries keyed by SQL plus analysis configuration. Cache
+unsupported results too, subject to the same bounds. Retain normalized output
+and findings instead of entire ASTs when possible. Raw SQL cache entries require
+an explicit retention limit; they may contain sensitive values.
+
+For unsupported, oversized, or failed analysis, aggregate timing and outcome by
+DataSource and bounded analysis status. These categories have no pattern ID.
+Count execution failures and analysis failures independently.
+
+### Catalog, statistics, and notable events
+
+| Dataset | Identity and contents | Update behavior |
+| --- | --- | --- |
+| Query catalog | Pattern ID, dialect, parameterized SQL, SQM structure, analysis revision, structural findings | Add per distinct retained pattern. Refresh the analysis if its revision changes. |
+| Execution statistics | Runtime ID, configured DataSource ID, pattern ID, first/last observation, counts, failures, timing and update counts | Aggregate processed executions. Variant-level findings carry observed occurrence counts for that source and revision. |
+| Notable events | Timestamp, runtime and DataSource IDs, event kind, optional pattern ID, and safe details such as duration or SQLState | Record selected slow executions and execution failures under configurable limits. |
+
+Use a runtime instance ID and a configured DataSource ID distinct from the pattern
+ID. Identical SQL from two DataSources can share a catalog entry while retaining
+independent statistics and event histories. The three datasets live in bounded
+memory and are published together in one snapshot. Separate on-disk datasets and
+historical storage can follow when needed.
+
+### Aggregation
+
+One worker owns mutable query statistics. Snapshots are immutable and safe for
+other threads. Initially use lifetime statistics for currently retained groups,
+with first/last observation timestamps; no rolling windows or misleading
+whole-process totals after eviction. Apply maximum catalog and statistics sizes
+and idle retention. When a group is evicted, release catalog entries that have
+no remaining references in retained statistics or events. Expose evictions and
+an explicitly labeled overflow category for observations without retained detail.
+
+Report execution count, success/failure count, elapsed total/min/max/average,
+and available update counts. A batch invocation counts as one timed execution;
+report its entry count separately. Preserve JDBC unknown-success and failed-entry
+sentinels and partial BatchUpdateException results without treating them as rows.
+Do not infer individual batch-entry latency.
+
+Execution duration covers the JDBC execution call, including driver/network work;
+it is not server-only time and excludes later result consumption. All per-query
+statistics describe processed observations. Include accepted, processed, dropped,
+analysis-unavailable, and evicted counters plus snapshot time. Do not claim a
+dropped event's query identity is known.
+
+## Analytics
+
+| View | First-release insight | Evidence and limits |
+| --- | --- | --- |
+| Query pattern | Statement kind, relations and aliases, read/write roles, column use in projections, joins, filters, grouping and ordering where identifiable, plus CTEs, nested queries, and row-limit shape | SQM structure. Preserve unresolved column references as unresolved. Physical access behind views and procedures is outside this inventory. |
+| Findings | Wildcard projections, explicit Cartesian joins, large explicit `IN` lists | Show the observed structure, why it may matter, and what to check. Plans, indexes, selectivity, and rows read require additional evidence. |
+| Workload rankings | Most frequent patterns, highest cumulative or average execution duration, failure counts, or finding severity | Use processed observations in the retained statistics. Show first/last observation and loss counters. |
+| Relation inventory | Patterns reading or modifying each identifiable relation, with links to those patterns and their associated executions and cumulative duration | Count a pattern once per relation even when it appears under several aliases. A query's full duration contributes to each referenced relation's associated total. Relation durations cannot be added to recover workload duration. |
+
+Derive the relation inventory from the same retained snapshot as the pattern
+view. Compute totals for the selected sources and matching patterns before
+applying the display limit. Label that scope and show how many pattern links the
+limit omits. Distinguish relations named in SQL from derived tables and CTE aliases.
+
+Findings have stable rule IDs, severity, explanation, structural location where
+available, and evidence such as a threshold. Rules are configurable and advisory.
+Exclude COUNT(*) from wildcard projection. Flag explicit CROSS JOIN initially;
+do not claim to prove every implicit Cartesian product. Large IN-list detection
+counts explicit entries, with a configurable threshold.
+
+Related query families, time trends, and request-level analytics such as
+suspected N+1 and duplicate queries depend on additional grouping, historical
+statistics, or request context and are later work.
+
+## Report content and output configuration
+
+### Joined snapshot
+
+Every successfully analyzed fingerprint includes the following, even when it has
+no findings:
+
+- A stable versioned fingerprint ID and dialect.
+- Pretty-printed normalized SQL rendered from the sanitized SQM model, with
+  literal values replaced by placeholders. This is a representative pattern,
+  not the original executed SQL.
+- An SQM-derived structural summary: statement kind, relations and aliases,
+  projections, joins and their predicates, filters, grouping, ordering, row-limit
+  shape, and nested-query/CTE counts where applicable. Use explicit unavailable
+  fields for unsupported details rather than inferring them from text.
+- Findings anchored to the relevant structure, with evidence, why it matters,
+  and a suggested investigation. Structural locations refer to the normalized
+  representation, not offsets into discarded original SQL.
+- Observed executions, failures, timing, available update counts, and retention
+  timestamps for each selected DataSource, alongside retained notable events.
+
+For DML, include the target relation, assignment column names, source-query shape,
+and RETURNING structure where supported, without retaining assigned literal values.
+The summary is a bounded InspectSQL projection of SQM, not a public SQM AST dump.
+Normalize a copy for display; analyzers can inspect the original parsed model
+transiently to recognize literal-dependent patterns, emitting only safe evidence.
+For example, a future leading-wildcard rule can report a boolean property without
+retaining the matched string. When variants grouped under one fingerprint produce
+different findings, retain per-finding observed occurrence counts, not only the
+first cached result. Normalization must not erase diagnostic evidence.
+
+Example pattern detail as rendered in a report:
+
+```text
+InspectSQL | source=orders | dialect=postgresql
+Processed=120 | dropped=0 | analysis unavailable=0
+Statistics: processed observations retained since the timestamps shown
+
+Pattern pg:v1:8c2a... | executions=120 | failures=0
+Execution time: total=960ms | avg=8ms | min=2ms | max=35ms
+
+SELECT *
+FROM orders AS o
+CROSS JOIN customers AS c
+WHERE o.status = ?;
+
+Structure:
+  SELECT; relations: orders(o), customers(c)
+  projection: wildcard
+  join: CROSS JOIN customers(c); no join predicate
+  filter: orders(o).status = parameter
+  grouping: none; ordering: none; SQL row limit: absent
+
+Findings:
+  CROSS_JOIN [warning] at join[0] | observed in 120 executions
+    Every qualifying orders row may combine with every customers row.
+    Check whether a relationship predicate was intended.
+  WILDCARD_PROJECTION [info] at projection[0] | observed in 120 executions
+    All columns are requested. Review whether explicit columns would suffice.
+
+Recent notable events:
+  10:42:19 UTC | slow execution | duration=35ms | threshold=30ms
+```
+
+HTML opens directly from disk and works offline. It offers a searchable pattern
+list, sortable workload columns, a relation view, and expandable details.
+Use stable anchors based on the full pattern ID so a user can paste an ID from an
+application log and find the pattern. JSON exports the same selected snapshot
+with a schema version, explicit units, and catalog, statistics, and event
+collections joined by ID. The optional text format is a compact human-readable
+summary of the snapshot.
+
+Each included statistics or event record with a pattern ID must resolve to an
+entry in that snapshot's catalog. Retain catalog definitions referenced by the
+bounded event buffer. If the catalog limit requires dropping a definition that
+still has references, prune its dependent records together and count those
+omissions. When report filters or size limits omit a pattern, omit its linked
+records and disclose the omission. Events with unavailable analysis carry a
+reason and no pattern ID. A log record can outlive the retention window, so an
+older ID may only resolve in an earlier export if the user saved it.
+
+Include health and loss counters, and label truncated structural details. If
+the complete SQL display exceeds the report limit, mark it omitted explicitly.
+Show the reason and statistics for unavailable analysis without using raw SQL
+as a fallback.
+
+### Notable events and application logs
+
+Capture execution failures and calls above a configured duration threshold in a
+bounded recent-event buffer. Keep event retention, event evictions, and log
+suppression visible as separate counters so they are distinguishable from lost
+execution observations. The catalog contains structural findings once per
+pattern and analysis revision. Newly discovered findings and analysis failures
+may become event kinds later if there is a use case for alerting on them.
+
+Optional SLF4J logging emits a concise record for a selected notable event.
+Include the full pattern ID when available and safe fields such as duration or
+SQLState. Here is a record with the pattern ID abbreviated for readability.
+
+```text
+2026-11-29T10:42:19Z event=slow_execution runtime=run-42 source=orders query=pg:v1:8c2a... durationMs=35
+```
+
+Apply a global rate limit and expose suppression counts in the snapshot.
+Aggregate every processed execution even when a notable event is evicted or its
+log record is suppressed. The application controls the log file, routing, and
+rotation through its logging backend.
+
+### Where output goes
+
+Configuration is programmatic in the framework-independent MVP. Constructing a
+runtime does not choose an application log directory or create files implicitly.
+Snapshots are available without automatic output. Users explicitly choose file
+or stream destinations and triggers. The PostgreSQL example writes a final HTML
+report and a JSON export from the same snapshot to documented paths.
+
+| Destination | Behavior |
+| --- | --- |
+| File path | HTML or JSON. Safely replace the latest snapshot using a temporary sibling file. |
+| Caller-supplied stream/writer | Text or JSON, including stdout. The caller retains ownership of the stream. |
+| SLF4J logger | Selected notable events through `io.github.icherg.inspectsql.events`. Configure independently of snapshot exports. |
+| Custom report consumer | Receives immutable report data for application-controlled storage or presentation |
+
+Apply the report view to an immutable snapshot before formatting and writing it.
+Each file contains one complete report. Run scheduled and shutdown output on a
+reporting worker with bounded pending work so a slow destination cannot stall
+analysis or application queries. A full event logging queue drops log records
+and increments a separate counter. On-demand export can write on the caller's
+thread. Count output failures and sanitize internal error messages.
+
+### User controls
+
+The proposed Java configuration schedules an HTML report and supplies a slow
+execution threshold. Event logging is disabled unless explicitly enabled.
+
+```java
+var reporting = ReportingConfig.builder()
+    .destination(ReportDestination.file(Path.of("reports/inspectsql.html")))
+    .format(ReportFormat.HTML)
+    .interval(Duration.ofSeconds(30))
+    .reportOnClose(true)
+    .maxPatterns(50)
+    .sortBy(QuerySort.TOTAL_EXECUTION_TIME)
+    .includeNormalizedSql(true)
+    .includeStructure(true)
+    .minimumFindingSeverity(Severity.INFO)
+    .build();
+
+var notableEvents = NotableEventsConfig.builder()
+    .slowThreshold(Duration.ofMillis(250))
+    .maxRecentEvents(200)
+    .build();
+```
+
+Expose the following explicit controls:
+
+- Destination and supported format. Validate incompatible combinations at startup.
+- Periodic interval (disabled by default), on-demand report generation, and an
+  opt-in final report on close. Periodic reports show current retained statistics,
+  not deltas. On-demand reporting sees processed events; a bounded flush operation
+  is required when the caller needs all previously accepted work included.
+- Pattern limit, ordering by total time/average time/count/finding severity,
+  datasource selection, and optional findings-only filtering. Default view includes
+  patterns without findings. Finding severity filters findings, not query statistics.
+- Inclusion of normalized SQL and structural summaries, both enabled by default
+  for configured reports; output-size limits and explicit truncation markers.
+- Notable event types, slow threshold, buffer size, and optional logging rate.
+  Capture failures in the recent-event buffer by default when its capacity is
+  positive. A disabled threshold keeps slow executions out of the buffer.
+- Identifier policy: preserve names by default so the report is useful, or redact
+  consistently across SQL, summaries, and findings. Bind values and raw SQL remain
+  excluded; no unsafe raw-output switch is required for the first release.
+
+Exclude raw SQL, bind values, database exception messages, comments, unverified
+hint bodies, and sensitive literal evidence from default output. Preserve
+fingerprint distinctions for hints where semantically relevant and report when
+display omits them. If safe SQL rendering fails, keep the available structural
+fields and mark SQL display unavailable. Escape all displayed content in HTML,
+including SQL identifiers, source labels, and diagnostic evidence. Preserved
+identifiers can still contain sensitive names.
+
+Start with one scheduled snapshot destination per runtime. Export the same
+snapshot on demand in another format and configure the event logger independently.
+File replacement must leave the previous report intact on failure. Document the
+filesystem requirements for atomic replacement. Historical storage and rotating
+report files are later work.
+
+### Lifecycle and ownership
+
+The InspectSQL runtime owns its workers, queue, and reporters. It never closes
+the user-supplied DataSource. Connection and statement close operations continue
+to delegate normally. Closing the runtime stops observation while wrapped JDBC
+calls continue to delegate.
+
+Make close idempotent: stop accepting events, drain within a configured deadline,
+account for abandoned queued events, request final reporting, and stop owned
+workers. Define the race between submission and close so every event is accepted
+or counted as dropped. A stuck parser or reporter must not make shutdown wait
+indefinitely. Maximum input size bounds retained input but does not establish a
+hard parser CPU timeout; investigate SQM behavior and document that limit.
+
+## Implementation milestones
+
+Implement a small vertical slice before broad JDBC coverage. Each milestone must
+leave the reactor build green and update the documented behavior.
+
+### 1. Verify SQM and freeze the small analysis contract
+
+- Select an accessible, pinned SQM version and verify Java compatibility.
+- Add only the required parser/model/transform/render dependencies.
+- Create fixtures for literals, prepared placeholders, quoted identifiers,
+  comments, hints, IN lists, unsupported syntax, and the three diagnostic rules.
+- Define analysis success/unavailable and safe display output without exposing ASTs.
+- Define the structure summary and prove SQM-based sanitized SQL rendering.
+- Specify the pattern ID inputs and verify that display and rule settings leave
+  the ID stable.
+
+Done when two literal variants group together, distinct structures remain
+distinct, and unsupported SQL produces a safe result with no raw-value output.
+
+### 2. Build the smallest observable execution path
+
+- Add immutable configuration, event, analysis-result, and snapshot types as needed.
+- Implement bounded submission, one worker, a bounded catalog, statistics per
+  source and pattern, and close.
+- Wrap DataSource -> Connection -> PreparedStatement for executeQuery first.
+- Preserve delegate exceptions and capture execution timing without fetching rows.
+- Add a simple snapshot consumer showing normalized SQL, structure, and statistics.
+
+Done when a real PostgreSQL prepared SELECT reaches a snapshot through SQM,
+repeated executions aggregate, and an execution failure reaches the caller unchanged.
+This is an internal checkpoint, not a release claiming full JDBC coverage.
+
+### 3. Complete first-release JDBC semantics
+
+- Cover Statement and PreparedStatement execute/query/update/large-update methods.
+- Cover statement and prepared batches, clearBatch, reuse, partial failures,
+  unknown update counts, and executeLargeBatch.
+- Verify getConnection/getStatement wrapper relationships, close, unwrap,
+  isWrapperFor, generated keys, multiple results, and unsupported vendor access.
+- Document unwrapped access as a possible observation bypass.
+- Specify CallableStatement support or observation exclusions explicitly.
+
+Done when contract tests prove delegation and no double counting; integration
+tests verify PostgreSQL failures, updates, and partial batch behavior.
+
+### 4. Add workload analytics and joined reports
+
+- Implement the three initial rules and configuration thresholds.
+- Add the relation inventory and workload rankings.
+- Build the joined snapshot and its offline HTML and versioned JSON formats.
+  Add the compact text view and configurable on-demand, periodic, and final output.
+- Add the bounded notable-event buffer and optional rate-limited SLF4J output.
+- Attach safe structural evidence and observed occurrence counts to findings.
+  Test literal-dependent finding differences within one fingerprint.
+- Verify sanitization, HTML escaping, reference integrity under eviction and
+  filtering, and log suppression under repeated failures.
+
+Done when a user can search the offline report for a logged ID and see its
+parameterized SQL, structure, findings, statistics, and recent events. The JSON
+export contains the equivalent data and validates that every ID resolves within
+the snapshot. Distinctive secret markers stay out of default output.
+
+### 5. Ship a reproducible PostgreSQL demonstration
+
+- Pin driver and database versions; provide explicit container startup instructions.
+- Add schema/seed SQL and a Java main with local/environment configuration.
+- Execute repeated parameterized SELECTs, literal variants, wildcard projection,
+  CROSS JOIN, a large IN list, updates/batches, and one intentional SQL error.
+- Drain and export `inspectsql.html` and `inspectsql.json` from the same final
+  snapshot to the documented example output directory. Print their paths and
+  close application-owned JDBC resources.
+- Add opt-in Testcontainers integration tests under `mvn -Ppostgresql-it verify`.
+  The default `mvn verify` must remain independent of Docker.
+
+Done when a new contributor can run documented commands from a clean checkout
+and open the HTML report to explore the query catalog, find the intentional
+failure, and verify that repeated SQL appears once as a catalog entry.
+
+### 6. Validate overload and prepare 0.1.0
+
+- Test queue saturation, distinct-SQL churn, cache/group eviction, reporter and
+  analyzer failures, shutdown deadlines, and submission/close races.
+- Benchmark wrapper-only overhead separately from full analysis throughput.
+  Include repeated SQL, distinct SQL, and overload; record allocation, throughput,
+  and latency distributions against an unwrapped baseline.
+- Publish tested versions, SQL coverage, default limits, privacy behavior,
+  metric definitions, example output, and known limitations.
+- Select a project license and add it before publication; configure release
+  coordinates/signing/publishing only for the chosen distribution destination.
+
+Done when the release gates below pass and a release artifact can be reproduced.
+
+## Release gates
+
+- All default unit/contract tests and opt-in PostgreSQL integration tests pass.
+- Statement behavior, exceptions, return values, and ownership survive wrapping.
+- No SQL parsing or diagnostics run on application execution threads.
+- Saturated submission does not wait for queue space; losses remain visible.
+- Queue, raw-SQL cache, catalog, statistics, findings, and notable events have
+  enforced limits.
+- Unsupported SQL retains basic execution observations without leaking its text.
+- Slow/failing reporters do not stall processing; analysis failures remain isolated.
+- Close is idempotent and bounded, and accounts for unfinished work.
+- Sanitization tests cover SQL literals, comments/hints, and database/parser errors.
+- Benchmarks and measurement limitations accompany the release.
+- The documented real-database example runs end to end.
+- Each analyzed pattern exposes normalized SQL and a structural summary alongside
+  its statistics, even when every rule passes. Display failures are explicit.
+- Pattern IDs remain stable across report formats and rule settings. Per-source
+  statistics stay distinct, and every emitted snapshot reference resolves.
+- The offline HTML report and JSON export agree on statistics and findings.
+  Test destination selection, filters, file replacement failures, stream
+  ownership, event retention, and rate limiting.
+
+## Later work
+
+Additional tested dialects, Spring Boot configuration, Micrometer and OpenTelemetry
+adapters, request-scoped suspected N+1 detection, selective origin capture,
+percentiles, result consumption timing, related query families, historical
+statistics and event storage, and an optional live dashboard. A future
+synchronous policy engine must remain separate from this observation pipeline.
