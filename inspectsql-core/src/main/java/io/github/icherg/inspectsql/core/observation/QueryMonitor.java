@@ -104,6 +104,12 @@ public final class QueryMonitor implements AutoCloseable {
      * Offers an observation without waiting for queue space or running analysis on this thread.
      */
     public boolean recordExecution(String sql, long elapsedNanos, boolean failed) {
+        return recordExecution(sql, elapsedNanos, failed, ExecutionDetails.UNSPECIFIED);
+    }
+
+    /** Offers an observation with optional driver outcome details. */
+    public boolean recordExecution(String sql, long elapsedNanos, boolean failed, ExecutionDetails details) {
+        Objects.requireNonNull(details);
         synchronized (mailbox) {
             if (!accepting) {
                 dropped++;
@@ -119,7 +125,7 @@ public final class QueryMonitor implements AutoCloseable {
                 diagnostics.record(ObservationLog.Code.QUEUE_FULL);
                 return false;
             }
-            pending.addLast(new Observation(sql, elapsedNanos, failed, Instant.now()));
+            pending.addLast(new Observation(sql, elapsedNanos, failed, Instant.now(), details));
             accepted++;
             mailbox.notifyAll();
             return true;
@@ -288,11 +294,10 @@ public final class QueryMonitor implements AutoCloseable {
     }
 
     private void aggregate(Observation observation, QueryAnalysis analysis) {
-        if (analysis instanceof QueryAnalysis.Available available) {
-            if (available.inspectorFailures() > 0) {
-                diagnostics.record(ObservationLog.Code.INSPECTOR_FAILED, available.inspectorFailures());
+        if (analysis instanceof QueryAnalysis.Available(QueryPattern pattern, List<QueryAnalysis.Inspection> inspections, int inspectorFailures)) {
+            if (inspectorFailures > 0) {
+                diagnostics.record(ObservationLog.Code.INSPECTOR_FAILED, inspectorFailures);
             }
-            var pattern = available.pattern();
             var stats = statistics.get(pattern.id());
             if (stats == null) {
                 if (statistics.size() >= limits.maxQueryGroups()) {
@@ -305,7 +310,7 @@ public final class QueryMonitor implements AutoCloseable {
                 statistics.put(pattern.id(), stats);
             }
             stats.add(observation);
-            stats.addInspections(available.inspections());
+            stats.addInspections(inspections);
         }
         else
             if (analysis instanceof QueryAnalysis.Unavailable(QueryAnalysis.Reason reason)) {
@@ -327,7 +332,7 @@ public final class QueryMonitor implements AutoCloseable {
         }
     }
 
-    private record Observation(String sql, long elapsedNanos, boolean failed, Instant completedAt) {
+    private record Observation(String sql, long elapsedNanos, boolean failed, Instant completedAt, ExecutionDetails details) {
     }
 
     private static final class Statistics {
@@ -338,6 +343,9 @@ public final class QueryMonitor implements AutoCloseable {
         private long totalNanos;
         private long minNanos = Long.MAX_VALUE;
         private long maxNanos;
+        private long batchExecutions;
+        private long batchEntries;
+        private ExecutionDetails.UpdateCounts updateCounts = ExecutionDetails.UpdateCounts.NONE;
         private Instant first;
         private Instant last;
 
@@ -349,6 +357,14 @@ public final class QueryMonitor implements AutoCloseable {
             totalNanos += observation.elapsedNanos();
             minNanos = Math.min(minNanos, observation.elapsedNanos());
             maxNanos = Math.max(maxNanos, observation.elapsedNanos());
+            var details = observation.details();
+            if (details.kind().isBatch()) {
+                batchExecutions++;
+                batchEntries += details.batchEntries();
+            }
+            if (details.updateCounts() != ExecutionDetails.UpdateCounts.NONE) {
+                updateCounts = updateCounts.plus(details.updateCounts());
+            }
             if (first == null || first.isAfter(observation.completedAt())) {
                 first = observation.completedAt();
             }
@@ -381,7 +397,7 @@ public final class QueryMonitor implements AutoCloseable {
             var inspections = new ArrayList<CountedInspection>(inspectionCounts.size());
             inspectionCounts.forEach((inspection, count) -> inspections.add(new CountedInspection(inspection, count)));
             return new ExecutionStatistics(executions, failures, totalNanos, minNanos, maxNanos, first, last,
-                inspections, omittedInspectionOccurrences);
+                inspections, omittedInspectionOccurrences, batchExecutions, batchEntries, updateCounts);
         }
     }
 }

@@ -16,9 +16,9 @@ and can enable concise, rate-limited SLF4J records for notable events.
 
 The core analyzes SQL using a supplied SQM dialect profile. It returns a stable
 pattern ID and a normalized SQM statement for diagnostics and report rendering.
-The analysis fixtures cover PostgreSQL and MySQL. The first JDBC checkpoint
-observes prepared queries through a JDBC URL prefix and builds an immutable snapshot. Broader JDBC
-coverage and report exports are upcoming milestones.
+The analysis fixtures cover PostgreSQL and MySQL. The JDBC driver observes
+statement and prepared-statement executions through a JDBC URL prefix and builds
+an immutable snapshot. Report exports are an upcoming milestone.
 
 ```java
 var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new));
@@ -63,6 +63,39 @@ Enable their IDs with `-Dinspectsql.inspectors=id1,id2` when starting the
 application. Each monitor reads the enabled list when it starts. Omit the
 property or leave it blank to run without inspectors. InspectSQL currently
 ships no built-in inspectors.
+
+## JDBC observation
+
+Use `jdbc:inspectsql:<subprotocol>:...` with the native JDBC driver on the
+classpath. InspectSQL observes `executeQuery`, `execute`, `executeUpdate`,
+`executeLargeUpdate`, `executeBatch`, and `executeLargeBatch` on `Statement` and
+`PreparedStatement`. It times each call once, including calls that throw, and
+offers the observation to a bounded queue. JDBC return values, generated keys,
+result navigation, and exceptions follow the native driver. Result sets obtained
+through an observed statement return that statement from `getStatement` when
+the driver identifies it as the owner. The wrapper delegates row access and
+closure.
+
+Snapshots include the sum and number of known update counts, including known
+zeros. `execute` returns a boolean, so its update count is unavailable to the
+monitor. Application calls to `getUpdateCount` and `getLargeUpdateCount` go
+straight to the driver. A batch contributes one timed execution and a separate
+entry count based on successful `addBatch` calls since the last `clearBatch` or
+batch execution, or the length of the driver count array if it is larger. The
+monitor classifies partial counts carried by `BatchUpdateException` and tracks
+`SUCCESS_NO_INFO` and `EXECUTE_FAILED` separately from known row counts. The row
+total saturates at `Long.MAX_VALUE`.
+
+Prepared batches use their SQL template for analysis. Batches submitted through
+`addBatch(String)` are grouped under `NO_SQL`. Unsupported SQL, including DDL
+that SQM cannot analyze, keeps basic execution statistics in the unavailable
+group for its analysis status. InspectSQL captures no bind values or database
+exception messages.
+
+`prepareCall` returns the native `CallableStatement`, whose executions are
+outside observation. `unwrap` and `isWrapperFor` recognize JDBC interfaces
+implemented by the wrapper and delegate other requests to the driver. Calls
+through a native object returned for a vendor interface can bypass observation.
 
 ## Build
 

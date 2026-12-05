@@ -5,6 +5,8 @@ import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
 import io.github.icherg.inspectsql.core.analysis.Renderers;
 import io.github.icherg.inspectsql.core.analysis.StructureCollector;
+import io.github.icherg.inspectsql.core.observation.ExecutionDetails.UpdateCounts;
+import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 import io.sqm.core.CastExpr;
@@ -18,10 +20,12 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -122,6 +126,101 @@ class PreparedQueryPostgresqlIT {
             + " source=postgresql count=1"), postgresLog);
         assertTrue(h2Log.contains("WARN UNSUPPORTED_SQL runtime=" + h2Monitor.snapshot().runtimeId()
             + " source=h2 count=1"), h2Log);
+    }
+
+    @Test
+    void preservesPostgresqlUpdatesGeneratedKeysMultipleResultsAndPartialBatches() throws Exception {
+        var analyzer = JdbcDialects.analyzerFor("postgresql", List.of());
+        String insert = "INSERT INTO jdbc_observation (id, value) VALUES (?, ?)";
+        var properties = new Properties();
+        properties.setProperty("user", POSTGRES.getUsername());
+        properties.setProperty("password", POSTGRES.getPassword());
+        // Use individual Simple Query messages so an earlier entry can commit before a later entry fails.
+        properties.setProperty("preferQueryMode", "simple");
+        try (var monitor = new QueryMonitor(new ObservationLog(Path.of("jdbc-observation-it.log")), analyzer);
+             var connection = ObservedConnection.wrap(DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties),
+                 monitor);
+             var statement = connection.createStatement()) {
+            assertEquals(0, statement.executeUpdate("CREATE TEMP TABLE jdbc_observation "
+                + "(id integer PRIMARY KEY, value integer NOT NULL)"));
+            try (var prepared = connection.prepareStatement(insert, Statement.RETURN_GENERATED_KEYS)) {
+                assertSame(connection, prepared.getConnection());
+                prepared.setInt(1, 1);
+                prepared.setInt(2, 10);
+                assertEquals(1, prepared.executeUpdate());
+                try (var keys = prepared.getGeneratedKeys()) {
+                    assertSame(prepared, keys.getStatement());
+                    assertTrue(keys.next());
+                    assertEquals(1, keys.getInt("id"));
+                    assertFalse(keys.next());
+                }
+                prepared.setInt(1, 2);
+                assertEquals(1L, prepared.executeLargeUpdate());
+            }
+
+            assertEquals(0, statement.executeUpdate("UPDATE jdbc_observation SET value = 20 WHERE id = 99"));
+            assertEquals(1L, statement.executeLargeUpdate("UPDATE jdbc_observation SET value = 20 WHERE id = 1"));
+            var duplicateInsert = "INSERT INTO jdbc_observation (id, value) VALUES (1, 10)";
+            var duplicate = assertThrows(PSQLException.class, () -> statement.executeUpdate(duplicateInsert));
+            assertEquals("23505", duplicate.getSQLState());
+
+            statement.addBatch("INSERT INTO jdbc_observation (id, value) VALUES (3, 10)");
+            statement.addBatch(duplicateInsert);
+            var plainBatch = assertThrows(BatchUpdateException.class, statement::executeBatch);
+            assertEquals("23505", plainBatch.getSQLState());
+            assertArrayEquals(new int[]{1, Statement.EXECUTE_FAILED}, plainBatch.getUpdateCounts());
+
+            try (var prepared = connection.prepareStatement(insert)) {
+                prepared.setInt(2, 10);
+                prepared.setInt(1, 4);
+                prepared.addBatch();
+                prepared.setInt(1, 1);
+                prepared.addBatch();
+                var preparedBatch = assertThrows(BatchUpdateException.class, prepared::executeLargeBatch);
+                assertEquals("23505", preparedBatch.getSQLState());
+                assertArrayEquals(new long[]{1, Statement.EXECUTE_FAILED}, preparedBatch.getLargeUpdateCounts());
+            }
+
+            assertTrue(statement.execute("SELECT 41; UPDATE jdbc_observation SET value = 30 WHERE id = 1; SELECT 42"));
+            var first = statement.getResultSet();
+            assertSame(statement, first.getStatement());
+            assertTrue(first.next());
+            assertEquals(41, first.getInt(1));
+            assertFalse(statement.getMoreResults());
+            assertTrue(first.isClosed());
+            assertEquals(1, statement.getUpdateCount());
+            assertTrue(statement.getMoreResults());
+            try (var last = statement.getResultSet()) {
+                assertTrue(last.next());
+                assertEquals(42, last.getInt(1));
+            }
+            assertFalse(statement.getMoreResults());
+            assertEquals(-1, statement.getUpdateCount());
+
+            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            var snapshot = monitor.snapshot();
+            assertEquals(new QuerySnapshot.Delivery(9, 9, 0, 0), snapshot.delivery());
+            var pattern = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(insert)).pattern();
+            var inserts = snapshot.statistics().get(pattern.id());
+            assertEquals(4, inserts.executions());
+            assertEquals(2, inserts.failures());
+            assertEquals(1, inserts.batchExecutions());
+            assertEquals(2, inserts.batchEntries());
+            assertEquals(new UpdateCounts(3, 3, 0, 1), inserts.updateCounts());
+            var plain = snapshot.unavailable().get(QueryAnalysis.Reason.NO_SQL);
+            assertEquals(1, plain.executions());
+            assertEquals(1, plain.failures());
+            assertEquals(1, plain.batchExecutions());
+            assertEquals(2, plain.batchEntries());
+            assertEquals(new UpdateCounts(1, 1, 0, 1), plain.updateCounts());
+            var update = assertInstanceOf(QueryAnalysis.Available.class,
+                analyzer.analyze("UPDATE jdbc_observation SET value = ? WHERE id = ?")).pattern();
+            assertEquals(new UpdateCounts(1, 2, 0, 0), snapshot.statistics().get(update.id()).updateCounts());
+            var unavailable = snapshot.unavailable().get(QueryAnalysis.Reason.UNSUPPORTED_SQL);
+            assertTrue(unavailable.executions() >= 1);
+            assertEquals(0, unavailable.failures());
+            assertEquals(new UpdateCounts(0, 1, 0, 0), unavailable.updateCounts());
+        }
     }
 
     private static void explain(Connection connection) throws SQLException {

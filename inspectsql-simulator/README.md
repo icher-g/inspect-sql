@@ -46,5 +46,6 @@ requires separate wiring.
 
 The native JDBC subprotocol identifies the source. All connections using the same
 subprotocol share a monitor. For example, H2 uses the source ID `h2` and the ANSI
-parser. Each monitor writes its source ID in diagnostic entries. This checkpoint
-observes `PreparedStatement.executeQuery()`.
+parser. Each monitor writes its source ID in diagnostic entries. See
+[JDBC observation](../README.md#jdbc-observation) for supported executions and
+delegation boundaries.
