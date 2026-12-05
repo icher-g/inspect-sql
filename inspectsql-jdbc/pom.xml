@@ -15,5 +15,42 @@
             <artifactId>inspectsql-core</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <version>${h2.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-ansi</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-mysql</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-oracle</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-postgresql</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-parser-sqlserver</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
     </dependencies>
 </project>

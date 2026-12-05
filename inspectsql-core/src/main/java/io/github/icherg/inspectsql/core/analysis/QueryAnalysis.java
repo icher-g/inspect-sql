@@ -1,5 +1,6 @@
 package io.github.icherg.inspectsql.core.analysis;
 
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -10,12 +11,25 @@ public sealed interface QueryAnalysis {
         NO_SQL,
         DIALECT_NOT_REGISTERED,
         UNSUPPORTED_SQL,
-        NORMALIZATION_UNAVAILABLE
+        NORMALIZATION_UNAVAILABLE,
+        ANALYSIS_FAILED
     }
 
-    record Available(QueryPattern pattern) implements QueryAnalysis {
+    record Available(QueryPattern pattern, List<Inspection> inspections, int inspectorFailures) implements QueryAnalysis {
         public Available {
             Objects.requireNonNull(pattern, "pattern");
+            inspections = List.copyOf(inspections);
+        }
+
+        public Available(QueryPattern pattern) {
+            this(pattern, List.of(), 0);
+        }
+    }
+
+    record Inspection(String inspectorId, InspectionResult result) {
+        public Inspection {
+            Objects.requireNonNull(inspectorId, "inspectorId");
+            Objects.requireNonNull(result, "result");
         }
     }
 

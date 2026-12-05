@@ -4,26 +4,30 @@ Status: proposed implementation plan. Target: `0.1.0`.
 
 ## Outcome
 
-A developer wraps a PostgreSQL DataSource, runs ordinary JDBC code, and opens an
-offline HTML report to explore the workload. They can find a pattern by SQL,
+A developer enables InspectSQL in the application's PostgreSQL connection
+configuration, runs ordinary JDBC code, and opens an offline HTML report to
+explore the workload. They can find a pattern by SQL,
 relation, or query ID and see its parameterized SQL, SQM-derived structure,
 findings, observed execution statistics, and recent notable events together.
 The same snapshot is available as versioned JSON for automated analysis.
 
-The first milestone provides a standalone analyzer for SQM dialect profiles. The remaining
-milestones describe the planned JDBC capture, aggregation, and reporting runtime.
+The standalone SQM analyzer and the initial prepared-query path are implemented.
+See the [simulator](../inspectsql-simulator/README.md) for JDBC URL configuration
+and the [integration suite](../inspectsql-it/README.md) for the PostgreSQL test.
+The later milestones describe broader JDBC
+coverage and reporting.
 
 ## Scope and decisions
 
 - Java 21, Maven, and package prefix `io.github.icherg.inspectsql`.
 - PostgreSQL is the first tested dialect; support is defined by tested SQL and
   driver versions rather than by a blanket SQM compatibility claim.
-- Explicit DataSource wrapping, with no agent or framework integration.
-- One bounded queue and one background analysis worker initially.
+- JDBC driver discovery and opt-in through the `jdbc:inspectsql:` URL prefix.
+- One bounded queue and one background analysis worker per JDBC source.
 - Statement and PreparedStatement execution, including batches and failures.
 - Counts, failures, total/min/max/average duration, and known update counts.
 - A bounded query catalog with stable pattern IDs and statistics per runtime,
-  DataSource, and pattern.
+  source, and pattern.
 - Initial rules: wildcard projection, explicit Cartesian join, large IN list.
 - A relation inventory and rankings based on observed workload, backed by SQM
   structure and aggregated execution statistics.
@@ -41,8 +45,9 @@ execution observation must survive unsupported SQL, including DDL.
 | Module | Responsibility |
 | --- | --- |
 | `inspectsql-core` | Configuration, execution events, bounded processing, SQM adapter, query catalog, workload analytics, notable events, snapshots, lifecycle, reporting |
-| `inspectsql-jdbc` | DataSource, connection, and statement wrappers; capture immutable observations and delegate JDBC calls |
-| `examples/postgresql` | Explicit database setup, schema/seed, workload, final report, and run instructions |
+| `inspectsql-jdbc` | Discoverable JDBC driver, internal connection and statement wrappers, and execution capture |
+| `inspectsql-simulator` | Runnable JDBC workload for checking connection wiring and diagnostics |
+| `inspectsql-it` | Opt-in PostgreSQL tests with Testcontainers |
 
 Core must not depend on Spring, a JDBC driver, or a logging implementation.
 Add dependency versions when used and manage them in the parent. Analysis and
@@ -52,7 +57,7 @@ The analyzer uses the parser, renderer, model, and JSON APIs from SQM 0.5.1.
 ## Data flow and contracts
 
 ```text
-Application -> wrapped DataSource -> connection/statement -> JDBC driver
+Application or pool -> InspectSQL JDBC driver -> connection/statement -> PostgreSQL JDBC driver
                                       |
                                execution event
                                       |
@@ -73,10 +78,32 @@ Application -> wrapped DataSource -> connection/statement -> JDBC driver
 
 Measure the delegated execution call with `System.nanoTime()`, publishing an
 event after completion or failure. Preserve the original return value or thrown
-exception. Instrumentation failures must not mask either. Do not broadly swallow
-fatal JVM errors as a way to claim failure isolation.
+exception. If instrumentation fails, skip that observation or its structural
+analysis and record a diagnostic. Leave the SQL call and its outcome with the
+driver. Fatal JVM errors remain outside this failure policy.
 
-An event contains SQL where available, DataSource identity, completion time,
+The driver gives each monitor an observation log. By default each source writes
+to `inspectsql-<source>-diagnostics.log` in the working directory. An explicit
+`inspectsql.diagnostics.file` path receives diagnostic entries from all sources,
+with the source ID on each entry. A separate worker batches repeated warnings
+and errors and creates the file on the first write. A JDBC registration failure
+uses `inspectsql-diagnostics.log` by default and is written directly without
+starting either worker or registering a shutdown hook. Diagnostic output excludes
+SQL, bind values, and exception text.
+An unwritable destination is reflected in `diagnosticWriteFailures` in the
+snapshot. Invalid monitor configuration disables capture.
+
+The JVM discovers the InspectSQL driver through the JDBC service provider
+file. Use `jdbc:inspectsql:<subprotocol>:...` to enable capture for an installed
+JDBC driver. InspectSQL forwards `jdbc:<subprotocol>:...` and uses the lowercase
+subprotocol as the source ID. Connections with the same subprotocol share one
+monitor and analyzer. The supported SQM profiles are PostgreSQL, MySQL, Oracle,
+and SQL Server. Unknown dialects use ANSI analysis with their own monitors.
+Directly constructed vendor DataSources need their own wiring. Each monitor
+starts on its first observed connection. The driver stops all monitors on
+deregistration or JVM shutdown.
+
+An event contains SQL where available, source ID, completion time,
 execution kind, elapsed duration, outcome, optional SQLState/vendor code, and update-count
 metadata. Never retain live JDBC objects, Throwable objects, or bind values in
 the event. Capture no database error message by default.
@@ -101,26 +128,45 @@ in the `Parsers` and `Renderers` repositories by dialect ID. The analyzer looks
 up the parser when it needs to parse SQL. The renderer uses the dialect ID on
 the catalog entry to select its renderer. Fixtures exercise PostgreSQL and MySQL.
 
-The ID has the form `dialect:v1:<digest>`. The SHA-256 input includes the
+The ID has the form `dialect:<version>:<digest>`. The SHA-256 input includes the
 fingerprint version, dialect, settings key, and sorted SQM JSON representation
 of the normalized statement. Display formatting and diagnostic configuration
 are independent. Use the full ID for references and a short prefix for display
 and search. Check fingerprint fixtures before upgrading SQM and bump the
 fingerprint version if the identity encoding changes.
 
-V1 replaces inline literals with `?` and groups them with existing JDBC `?`
-markers in the same positions. The retained SQM tree distinguishes `$1` from
+Normalization replaces inline SQL literals with `?` and groups them with existing
+JDBC `?` markers in the same positions. Unhinted statements use `v1`. Statements
+with hints use `v2`, which retains hint arguments in the model and fingerprint.
+The retained SQM tree distinguishes `$1` from
 `$2`, regardless of how the SQM renderer displays them. SQM decides which input
 its dialect supports. Record gaps in SQM, for example [PostgreSQL hint comments](https://github.com/icher-g/sqm/issues/521).
 The analyzer returns a reason without SQL or exception text when SQM cannot
 parse or normalize the statement.
 
 Keep the normalized SQM statement with its catalog ID. Render that tree with SQM
-on demand. Record the presence of hints during the normalization pass so the
-parameterized view can omit opaque hint text without lexing the rendered SQL.
-If the view withholds SQL or rendering fails, keep the available catalog data.
+on demand. The parameterized view can render hints in the selected dialect,
+remove them from a copy of the tree, or mark each removed hint with a
+`/* hint removed */` comment at its statement or table reference. The last
+option is the default. If rendering fails, keep the available catalog data.
 Normalized SQL can still reveal identifiers. Configured capture limits apply
 before the analyzer runs.
+
+Each monitor calls one `SqlAnalyzer`. `QueryAnalyzer` parses once, derives the
+normalized pattern, and passes the original read-only SQM statement to the
+configured `QueryInspector` instances. Each returns zero or more results with a
+stable code and safe scalar evidence. `QueryAnalysis.Available` carries each
+result with its inspector ID. The monitor counts the executions in which each
+distinct result appeared. Results with different evidence can share a pattern
+ID and keep separate counts. The snapshot retains the first 64 distinct results
+per pattern and counts omitted result occurrences. Runtime inspector failures
+write `INSPECTOR_FAILED` and allow the remaining checks and execution statistics
+to proceed.
+
+JDBC reads the comma-separated IDs in `inspectsql.inspectors` when the monitor
+starts. Java service providers supply the available inspectors. The default
+list is empty. Missing or broken providers produce an
+`INVALID_INSPECTOR_CONFIGURATION` warning and leave query capture running.
 
 For structural counts, register the names and node matchers that a feature needs.
 A `StructureCollector` runs them over one SQM visitor pass. For example, a
@@ -134,7 +180,7 @@ and findings for catalog entries. Raw SQL cache entries require an explicit
 retention limit because they may contain sensitive values.
 
 For unsupported, oversized, or failed analysis, aggregate timing and outcome by
-DataSource and bounded analysis status. These categories have no pattern ID.
+source and bounded analysis status. These categories have no pattern ID.
 Count execution failures and analysis failures independently.
 
 ### Catalog, statistics, and notable events
@@ -142,14 +188,21 @@ Count execution failures and analysis failures independently.
 | Dataset | Identity and contents | Update behavior |
 | --- | --- | --- |
 | Query catalog | Pattern ID, dialect, parameterized SQL, SQM structure, analysis revision, structural findings | Add per distinct retained pattern. Refresh the analysis if its revision changes. |
-| Execution statistics | Runtime ID, configured DataSource ID, pattern ID, first/last observation, counts, failures, timing and update counts | Aggregate processed executions. Variant-level findings carry observed occurrence counts for that source and revision. |
-| Notable events | Timestamp, runtime and DataSource IDs, event kind, optional pattern ID, and safe details such as duration or SQLState | Record selected slow executions and execution failures under configurable limits. |
+| Execution statistics | Runtime ID, source ID, pattern ID, first/last observation, counts, failures, timing and update counts | Aggregate processed executions. Variant-level findings carry observed occurrence counts for that source and revision. |
+| Notable events | Timestamp, runtime and source IDs, event kind, optional pattern ID, and safe details such as duration or SQLState | Record selected slow executions and execution failures under configurable limits. |
 
-Use a runtime instance ID and a configured DataSource ID distinct from the pattern
-ID. Identical SQL from two DataSources can share a catalog entry while retaining
-independent statistics and event histories. The three datasets live in bounded
+Use a runtime instance ID and a source ID distinct from the pattern ID. Identical
+SQL from two sources can share a catalog entry while retaining independent
+statistics and event histories. The three datasets live in bounded
 memory and are published together in one snapshot. Separate on-disk datasets and
 historical storage can follow when needed.
+
+In the prepared-query checkpoint, each `QueryMonitor` owns its source's catalog
+and statistics. It retains the first groups that fit its configured cap and
+aggregates later groups into one overflow total. It exposes immutable snapshots
+with accepted, processed, dropped, and abandoned counts. Drop and overflow counts
+cover different stages. A processed execution can contribute to overflow when
+the catalog is full.
 
 ### Aggregation
 
@@ -216,7 +269,7 @@ no findings:
   and a suggested investigation. Structural locations refer to the normalized
   representation, not offsets into discarded original SQL.
 - Observed executions, failures, timing, available update counts, and retention
-  timestamps for each selected DataSource, alongside retained notable events.
+  timestamps for each selected source, alongside retained notable events.
 
 For DML, include the target relation, assignment column names, source-query shape,
 and RETURNING structure where supported, without retaining assigned literal values.
@@ -231,7 +284,7 @@ first cached result. Normalization must not erase diagnostic evidence.
 Example pattern detail as rendered in a report:
 
 ```text
-InspectSQL | source=orders | dialect=postgresql
+InspectSQL | source=postgresql | dialect=postgresql
 Processed=120 | dropped=0 | analysis unavailable=0
 Statistics: processed observations retained since the timestamps shown
 
@@ -297,7 +350,7 @@ Include the full pattern ID when available and safe fields such as duration or
 SQLState. Here is a record with the pattern ID abbreviated for readability.
 
 ```text
-2026-11-29T10:42:19Z event=slow_execution runtime=run-42 source=orders query=pg:v1:8c2a... durationMs=35
+2026-11-29T10:42:19Z event=slow_execution runtime=run-42 source=postgresql query=pg:v1:8c2a... durationMs=35
 ```
 
 Apply a global rate limit and expose suppression counts in the snapshot.
@@ -307,10 +360,9 @@ rotation through its logging backend.
 
 ### Where output goes
 
-Configuration is programmatic in the framework-independent MVP. Constructing a
-runtime does not choose an application log directory or create files implicitly.
-Snapshots are available without automatic output. Users explicitly choose file
-or stream destinations and triggers. The PostgreSQL example writes a final HTML
+Configuration is programmatic in the framework-independent MVP. Users explicitly
+choose report file or stream destinations and triggers. Diagnostic logging has
+its own file setting. The PostgreSQL example writes a final HTML
 report and a JSON export from the same snapshot to documented paths.
 
 | Destination | Behavior |
@@ -360,10 +412,12 @@ Expose the following explicit controls:
   not deltas. On-demand reporting sees processed events; a bounded flush operation
   is required when the caller needs all previously accepted work included.
 - Pattern limit, ordering by total time/average time/count/finding severity,
-  datasource selection, and optional findings-only filtering. Default view includes
+  source selection, and optional findings-only filtering. Default view includes
   patterns without findings. Finding severity filters findings, not query statistics.
 - Inclusion of normalized SQL and structural summaries, both enabled by default
   for configured reports; output-size limits and explicit truncation markers.
+- Hint display in parameterized SQL. The default marks removed hints. The report
+  can also remove hints silently or preserve their rendered contents.
 - Opt-in display of the original SQL for an individual observation, including
   inline values. Capture and retain those samples only when configured and label
   which execution each sample represents. The core renderer accepts the original
@@ -394,8 +448,8 @@ report files are later work.
 
 ### Lifecycle and ownership
 
-The InspectSQL runtime owns its workers, queue, and reporters. It never closes
-the user-supplied DataSource. Connection and statement close operations continue
+The InspectSQL runtime owns its workers, queue, and reporters. The application or
+pool owns its JDBC resources. Connection and statement close operations continue
 to delegate normally. Closing the runtime stops observation while wrapped JDBC
 calls continue to delegate.
 
@@ -431,7 +485,8 @@ distinct, and unsupported SQL produces a safe result with no raw-value output.
 - Add immutable configuration, event, analysis-result, and snapshot types as needed.
 - Implement bounded submission, one worker, a bounded catalog, statistics per
   source and pattern, and close.
-- Wrap DataSource -> Connection -> PreparedStatement for executeQuery first.
+- Discover the InspectSQL driver through JDBC and wrap `Connection` and
+  `PreparedStatement` internally for `executeQuery`.
 - Preserve delegate exceptions and capture execution timing without fetching rows.
 - Add a simple snapshot consumer showing normalized SQL, structure, and statistics.
 
@@ -478,7 +533,7 @@ the snapshot. Distinctive secret markers stay out of default output.
 - Drain and export `inspectsql.html` and `inspectsql.json` from the same final
   snapshot to the documented example output directory. Print their paths and
   close application-owned JDBC resources.
-- Add opt-in Testcontainers integration tests under `mvn -Ppostgresql-it verify`.
+- Extend the Testcontainers integration suite under `mvn -Ppostgresql-it verify`.
   The default `mvn verify` must remain independent of Docker.
 
 Done when a new contributor can run documented commands from a clean checkout

@@ -2,8 +2,11 @@ package io.github.icherg.inspectsql.core.analysis;
 
 import io.sqm.core.InsertStatement;
 import io.sqm.core.QualifiedStarSelectItem;
+import io.sqm.core.SelectQuery;
 import io.sqm.core.StarSelectItem;
+import io.sqm.core.Statement;
 import io.sqm.core.Table;
+import io.sqm.core.ValuesTable;
 import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.parser.mysql.spi.MySqlSpecs;
 import io.sqm.parser.postgresql.spi.PostgresSpecs;
@@ -15,6 +18,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static io.github.icherg.inspectsql.core.analysis.QueryAnalysis.Reason.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -91,6 +97,43 @@ class QueryAnalyzerTest {
     }
 
     @Test
+    void runsInspectorsOnOneParsedStatementAndContinuesAfterAnInspectorFails() {
+        var parserRequests = new AtomicInteger();
+        var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, () -> {
+            parserRequests.incrementAndGet();
+            return new PostgresSpecs();
+        }));
+        var original = new AtomicReference<Statement>();
+        var firstFinding = new InspectionResult("first-finding", Map.of("count", 3L));
+        var secondFinding = new InspectionResult("second-finding");
+        var lastFinding = new InspectionResult("last-finding", Map.of("present", true));
+        var inspectingAnalyzer = new QueryAnalyzer(POSTGRES, parsers, List.of(
+            new TestInspector("first", statement -> {
+                original.set(statement);
+                return List.of(firstFinding, secondFinding);
+            }),
+            new TestInspector("broken", statement -> {
+                throw new IllegalStateException("private exception text");
+            }),
+            new TestInspector("last", statement -> {
+                assertSame(original.get(), statement);
+                return List.of(lastFinding);
+            })));
+
+        var result = assertInstanceOf(QueryAnalysis.Available.class, inspectingAnalyzer.analyze("SELECT 123456"));
+        assertEquals(1, parserRequests.get());
+        assertEquals(List.of(new QueryAnalysis.Inspection("first", firstFinding),
+            new QueryAnalysis.Inspection("first", secondFinding), new QueryAnalysis.Inspection("last", lastFinding)),
+            result.inspections());
+        assertEquals(1, result.inspectorFailures());
+        assertEquals(pattern(analyzer, "SELECT ?"), result.pattern());
+
+        original.set(null);
+        assertEquals(new QueryAnalysis.Unavailable(UNSUPPORTED_SQL), inspectingAnalyzer.analyze("SELECT 'unterminated"));
+        assertNull(original.get());
+    }
+
+    @Test
     void runsRegisteredCountersAcrossNestedQueryBlocks() {
         var pattern = pattern(analyzer, """
             WITH recent AS (SELECT * FROM sales.orders)
@@ -134,17 +177,77 @@ class QueryAnalyzerTest {
     }
 
     @Test
-    void retainsTheCatalogEntryWhenReportPolicyWithholdsSql() {
+    void rendersStatementHintsAccordingToTheSelectedPolicy() {
         var mysqlAnalyzer = new QueryAnalyzer(MYSQL, PARSERS);
-        var original = "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id FROM orders";
+        var original = "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id FROM orders WHERE id = 123456";
         var hinted = pattern(mysqlAnalyzer, original);
-        var unhinted = pattern(mysqlAnalyzer, "SELECT id FROM orders");
+        var unhinted = pattern(mysqlAnalyzer, "SELECT id FROM orders WHERE id = 123456");
+        var withoutHint = render(unhinted);
+        var removeHints = new QueryRenderer(RENDERERS, QueryRenderer.HintDisplay.REMOVE);
+        var preserveHints = new QueryRenderer(RENDERERS, QueryRenderer.HintDisplay.PRESERVE);
 
         assertNotEquals(hinted.id(), unhinted.id());
-        assertTrue(renderer.render(hinted).isEmpty());
+        assertTrue(hinted.id().matches("mysql:v2:[0-9a-f]{64}"));
+        assertNotEquals(hinted.id(), pattern(mysqlAnalyzer, original.replace("1000", "2000")).id());
+        assertEquals(hinted.id(), pattern(mysqlAnalyzer, original.replace("123456", "654321")).id());
+        assertEquals(withoutHint, removeHints.render(hinted).orElseThrow());
+        assertEquals(withoutHint.replace("SELECT ", "SELECT /* hint removed */ "), render(hinted));
+        var withHint = preserveHints.render(hinted).orElseThrow();
+        assertTrue(withHint.contains("/*+ MAX_EXECUTION_TIME(1000) */"), withHint);
+        assertTrue(withHint.contains("id = ?"), withHint);
+        assertFalse(withHint.contains("123456"), withHint);
         assertTrue(renderer.renderOriginal(original).isEmpty());
-        var withOriginal = new QueryRenderer(RENDERERS, QueryRenderer.Display.INCLUDE_ORIGINAL);
+        var withOriginal = new QueryRenderer(RENDERERS, QueryRenderer.Display.INCLUDE_ORIGINAL, QueryRenderer.HintDisplay.REMOVE);
         assertEquals(original, withOriginal.renderOriginal(original).orElseThrow());
+    }
+
+    @Test
+    void removesNestedStatementAndTableHintsWithoutChangingIdentifiers() {
+        var mysqlAnalyzer = new QueryAnalyzer(MYSQL, PARSERS);
+        var hinted = pattern(mysqlAnalyzer, """
+            SELECT t.`use index` FROM (
+                SELECT /*+ MAX_EXECUTION_TIME(2000) BKA(orders) */ `use index`
+                FROM orders USE INDEX (private_index) WHERE id = 54321
+            ) AS t
+            """);
+        var unhinted = pattern(mysqlAnalyzer, """
+            SELECT t.`use index` FROM (SELECT `use index` FROM orders WHERE id = ?) AS t
+            """);
+        var removeHints = new QueryRenderer(RENDERERS, QueryRenderer.HintDisplay.REMOVE);
+        var preserveHints = new QueryRenderer(RENDERERS, QueryRenderer.HintDisplay.PRESERVE);
+
+        assertEquals(render(unhinted), removeHints.render(hinted).orElseThrow());
+        assertEquals(render(unhinted)
+            .replace("SELECT `use index`", "SELECT /* hint removed */ /* hint removed */ `use index`")
+            .replace("FROM orders", "FROM orders /* hint removed */"), render(hinted));
+        var withHints = preserveHints.render(hinted).orElseThrow();
+        assertTrue(withHints.contains("MAX_EXECUTION_TIME(2000)"), withHints);
+        assertTrue(withHints.contains("USE INDEX (private_index)"), withHints);
+        assertTrue(withHints.contains("t.`use index`"), withHints);
+        assertTrue(withHints.contains("AS t"), withHints);
+        assertTrue(withHints.contains("id = ?"), withHints);
+    }
+
+    @Test
+    void marksTableHintsOnlyAtTheTablesTheyBelongTo() {
+        var mysqlAnalyzer = new QueryAnalyzer(MYSQL, PARSERS);
+        var hinted = pattern(mysqlAnalyzer, """
+            SELECT o.id FROM orders AS o USE INDEX (private_index)
+            JOIN customers AS c ON o.id = c.id
+            """);
+        var unhinted = pattern(mysqlAnalyzer, "SELECT o.id FROM orders AS o JOIN customers AS c ON o.id = c.id");
+
+        assertEquals(render(unhinted).replace("orders AS o", "orders AS o /* hint removed */"), render(hinted));
+    }
+
+    @Test
+    void keepsValuesTableAliasesWhenReplacingLiterals() {
+        var pattern = pattern(analyzer, "SELECT t.id FROM (VALUES (42)) AS t(id)");
+        var query = assertInstanceOf(SelectQuery.class, pattern.statement());
+        var values = assertInstanceOf(ValuesTable.class, query.from());
+        assertEquals("t", values.alias().value());
+        assertEquals("id", values.columnAliases().getFirst().value());
+        assertEquals(pattern.id(), pattern(analyzer, "SELECT t.id FROM (VALUES (99)) AS t(id)").id());
     }
 
     @Test
@@ -190,5 +293,12 @@ class QueryAnalyzerTest {
 
     private String render(QueryPattern pattern) {
         return renderer.render(pattern).orElseThrow();
+    }
+
+    private record TestInspector(String id, Function<Statement, List<InspectionResult>> test) implements QueryInspector {
+        @Override
+        public List<InspectionResult> inspect(Statement statement) {
+            return test.apply(statement);
+        }
     }
 }
