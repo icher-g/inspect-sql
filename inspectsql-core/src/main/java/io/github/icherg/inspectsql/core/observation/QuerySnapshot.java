@@ -46,7 +46,10 @@ public record QuerySnapshot(
         Instant firstObservedAt,
         Instant lastObservedAt,
         List<CountedInspection> inspections,
-        long omittedInspectionOccurrences
+        long omittedInspectionOccurrences,
+        long batchExecutions,
+        long batchEntries,
+        ExecutionDetails.UpdateCounts updateCounts
     ) {
         public ExecutionStatistics {
             inspections = List.copyOf(inspections);

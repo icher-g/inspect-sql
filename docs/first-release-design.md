@@ -11,11 +11,13 @@ relation, or query ID and see its parameterized SQL, SQM-derived structure,
 findings, observed execution statistics, and recent notable events together.
 The same snapshot is available as versioned JSON for automated analysis.
 
-The standalone SQM analyzer and the initial prepared-query path are implemented.
+The standalone SQM analyzer and the Statement and PreparedStatement execution
+paths are implemented.
 See the [simulator](../inspectsql-simulator/README.md) for JDBC URL configuration
 and the [integration suite](../inspectsql-it/README.md) for the PostgreSQL test.
-The later milestones describe broader JDBC
-coverage and reporting.
+See [JDBC observation](../README.md#jdbc-observation) for execution coverage,
+update-count semantics, and delegation boundaries. Later milestones cover
+workload analytics and reporting.
 
 ## Scope and decisions
 
