@@ -2,7 +2,7 @@
 
 SQL observability and structural diagnostics for Java applications.
 
-InspectSQL will wrap a JDBC `DataSource`, observe executions, and use
+InspectSQL observes executions from a configured JDBC connection and uses
 [SQM](https://github.com/icher-g/sqm) to group query patterns and identify SQL
 structures that deserve investigation. A query catalog gives each parameterized
 structure a stable ID. Reports link it to SQM-derived findings, relation usage,
@@ -16,8 +16,9 @@ and can enable concise, rate-limited SLF4J records for notable events.
 
 The core analyzes SQL using a supplied SQM dialect profile. It returns a stable
 pattern ID and a normalized SQM statement for diagnostics and report rendering.
-The analysis fixtures cover PostgreSQL and MySQL. JDBC capture and reporting
-are upcoming milestones.
+The analysis fixtures cover PostgreSQL and MySQL. The first JDBC checkpoint
+observes prepared queries through a JDBC URL prefix and builds an immutable snapshot. Broader JDBC
+coverage and report exports are upcoming milestones.
 
 ```java
 var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new));
@@ -35,10 +36,33 @@ SQM parser and renderer artifacts for the dialect you supply. See the
 [analysis contract](docs/first-release-design.md#analysis-and-identity) for
 normalization rules and availability limits.
 
+Configure parameterized SQL with `new QueryRenderer(renderers, hintDisplay)`.
+`HintDisplay.MARK_REMOVED` is the default. It places a `/* hint removed */`
+comment at the statement or table reference for each removed hint.
+`HintDisplay.REMOVE` omits hints silently. `HintDisplay.PRESERVE` renders the
+parsed hints in the selected SQM dialect, including their argument values.
+
 For reports that explicitly allow original SQL, construct the renderer with
 `QueryRenderer.Display.INCLUDE_ORIGINAL` and call `renderOriginal` with the SQL
 from the selected observation. The original text includes its inline literals.
 JDBC bind values are separate from the SQL text.
+
+### Query inspectors
+
+A `QueryInspector` is one check on a parsed SQM `Statement`. To supply checks
+directly, pass a list to `new QueryAnalyzer(profile, parsers, inspectors)`.
+The analyzer parses each statement once and gives the same parsed tree to
+each enabled inspector. An inspector returns a list of `InspectionResult`
+values, each with a code and optional scalar evidence. `QueryAnalysis.Available`
+includes the results and their inspector IDs. The snapshot counts executions
+for each distinct result per retained query pattern.
+
+For JDBC, register provider classes with public no-argument constructors in
+`META-INF/services/io.github.icherg.inspectsql.core.analysis.QueryInspector`.
+Enable their IDs with `-Dinspectsql.inspectors=id1,id2` when starting the
+application. Each monitor reads the enabled list when it starts. Omit the
+property or leave it blank to run without inspectors. InspectSQL currently
+ships no built-in inspectors.
 
 ## Build
 
@@ -51,13 +75,21 @@ mvn verify
 CI runs the same build for pull requests and pushes to `main`. Each run makes
 Surefire test results and JaCoCo coverage reports available as an artifact.
 
+Run the [simulator](inspectsql-simulator/README.md) to see the JDBC wiring and
+inspect the diagnostic log. Use `mvn -Ppostgresql-it verify` for the opt-in
+[PostgreSQL integration suite](inspectsql-it/README.md).
+
 ## Layout
 
 - `inspectsql-core`: processing, SQM analysis, diagnostics, aggregation, and snapshots.
-- `inspectsql-jdbc`: JDBC wrappers, depending on core.
-- `examples/postgresql`: future runnable PostgreSQL example, depending on JDBC.
+- `inspectsql-jdbc`: JDBC driver integration and internal JDBC wrappers, depending on core.
+- `inspectsql-simulator`: runnable JDBC workload for manual testing.
+- `inspectsql-it`: real PostgreSQL tests, enabled by the `postgresql-it` profile.
 - [First-release design](docs/first-release-design.md): scope, architecture, milestones, and release gates.
 - [First-release user stories on GitHub](https://github.com/icher-g/inspect-sql/issues) with acceptance criteria for each milestone.
 
-The first release targets PostgreSQL. Framework integrations, live dashboards, N+1
-detection, percentiles, and SQL rewriting are outside its scope.
+The first release is tested end to end with PostgreSQL. The `jdbc:inspectsql:`
+prefix delegates to the driver named in the rest of the URL. Analysis uses the
+matching SQM dialect when available and ANSI otherwise. Framework integrations,
+live dashboards, N+1 detection, percentiles, and SQL rewriting are outside the
+first release scope.

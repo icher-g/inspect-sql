@@ -1,0 +1,3 @@
+io.github.icherg.inspectsql.jdbc.InspectSqlDriverTest$LiteralInspector
+io.github.icherg.inspectsql.jdbc.InspectSqlDriverTest$UnselectedInspector
+io.github.icherg.inspectsql.jdbc.InspectSqlDriverTest$BrokenInspector

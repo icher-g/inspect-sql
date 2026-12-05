@@ -8,12 +8,15 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.sqm.core.*;
-import io.sqm.core.transform.RecursiveNodeTransformer;
 import io.sqm.core.utils.HashUtils;
 import io.sqm.json.SqmJsonMixins;
 import io.sqm.parser.spi.ParseContext;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import static io.github.icherg.inspectsql.core.analysis.QueryAnalysis.Reason.*;
@@ -21,8 +24,9 @@ import static io.github.icherg.inspectsql.core.analysis.QueryAnalysis.Reason.*;
 /**
  * Analyzes statements parsed by the configured SQM dialect.
  */
-public final class QueryAnalyzer {
+public final class QueryAnalyzer implements SqlAnalyzer {
     private static final String FINGERPRINT_VERSION = "v1";
+    private static final String HINTED_FINGERPRINT_VERSION = "v2";
     private static final ObjectWriter FINGERPRINT_WRITER =
         SqmJsonMixins.configure(JsonMapper.builder()
                 .addModule(new Jdk8Module())
@@ -34,12 +38,26 @@ public final class QueryAnalyzer {
 
     private final DialectProfile profile;
     private final Parsers parsers;
+    private final Map<String, QueryInspector> inspectors;
 
     public QueryAnalyzer(DialectProfile profile, Parsers parsers) {
-        this.profile = Objects.requireNonNull(profile, "profile");
-        this.parsers = Objects.requireNonNull(parsers, "parsers");
+        this(profile, parsers, List.of());
     }
 
+    public QueryAnalyzer(DialectProfile profile, Parsers parsers, List<? extends QueryInspector> inspectors) {
+        this.profile = Objects.requireNonNull(profile, "profile");
+        this.parsers = Objects.requireNonNull(parsers, "parsers");
+        Map<String, QueryInspector> byId = new LinkedHashMap<>();
+        for (var inspector : inspectors) {
+            var id = inspector.id();
+            if (id == null || id.isBlank() || byId.putIfAbsent(id, inspector) != null) {
+                throw new IllegalArgumentException("Query inspectors require unique, nonblank IDs");
+            }
+        }
+        this.inspectors = Collections.unmodifiableMap(byId);
+    }
+
+    @Override
     public QueryAnalysis analyze(String sql) {
         if (sql == null || sql.isBlank()) {
             return new QueryAnalysis.Unavailable(NO_SQL);
@@ -59,23 +77,43 @@ public final class QueryAnalyzer {
             return new QueryAnalysis.Unavailable(UNSUPPORTED_SQL);
         }
 
+        QueryPattern pattern;
         try {
             var transformer = new PlaceholderTransformer();
             var normalized = (Statement) statement.accept(transformer);
             var dialectName = profile.dialect().value();
-            var identity = List.of(FINGERPRINT_VERSION, dialectName, profile.settingsKey(), normalized);
+            var version = transformer.hasHints ? HINTED_FINGERPRINT_VERSION : FINGERPRINT_VERSION;
+            var identity = List.of(version, dialectName, profile.settingsKey(), normalized);
             var digest = HashUtils.sha256Hex(FINGERPRINT_WRITER.writeValueAsBytes(identity));
-            return new QueryAnalysis.Available(new QueryPattern(
-                dialectName + ":" + FINGERPRINT_VERSION + ":" + digest,
+            pattern = new QueryPattern(
+                dialectName + ":" + version + ":" + digest,
                 profile.dialect(),
                 normalized,
-                transformer.hasHints));
+                transformer.hasHints);
         } catch (RuntimeException | JsonProcessingException e) {
             return new QueryAnalysis.Unavailable(NORMALIZATION_UNAVAILABLE);
         }
+
+        if (inspectors.isEmpty()) {
+            return new QueryAnalysis.Available(pattern);
+        }
+
+        var inspections = new ArrayList<QueryAnalysis.Inspection>();
+        int failures = 0;
+        for (var entry : inspectors.entrySet()) {
+            try {
+                var results = entry.getValue().inspect(statement);
+                for (var result : results) {
+                    inspections.add(new QueryAnalysis.Inspection(entry.getKey(), result));
+                }
+            } catch (RuntimeException | LinkageError e) {
+                failures++;
+            }
+        }
+        return new QueryAnalysis.Available(pattern, inspections, failures);
     }
 
-    private static final class PlaceholderTransformer extends RecursiveNodeTransformer {
+    private static final class PlaceholderTransformer extends TableAliasPreservingTransformer {
         private boolean hasHints;
 
         @Override
@@ -94,13 +132,13 @@ public final class QueryAnalyzer {
         @Override
         public Node visitStatementHint(StatementHint hint) {
             hasHints = true;
-            return super.visitStatementHint(hint);
+            return hint;
         }
 
         @Override
         public Node visitTableHint(TableHint hint) {
             hasHints = true;
-            return super.visitTableHint(hint);
+            return hint;
         }
     }
 }

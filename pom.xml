@@ -11,12 +11,14 @@
     <modules>
         <module>inspectsql-core</module>
         <module>inspectsql-jdbc</module>
-        <module>examples/postgresql</module>
+        <module>inspectsql-simulator</module>
     </modules>
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
         <sqm.version>0.5.1</sqm.version>
         <junit.version>5.10.3</junit.version>
+        <postgresql.version>42.7.15</postgresql.version>
+        <h2.version>2.5.252</h2.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     </properties>
@@ -54,4 +56,12 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>postgresql-it</id>
+            <modules>
+                <module>inspectsql-it</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>
