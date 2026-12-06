@@ -5,10 +5,10 @@ import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
 import io.github.icherg.inspectsql.core.analysis.Renderers;
 import io.github.icherg.inspectsql.core.analysis.StructureCollector;
-import io.github.icherg.inspectsql.core.observation.ExecutionDetails.UpdateCounts;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
+import io.github.icherg.inspectsql.core.observation.UpdateCounts;
 import io.sqm.core.CastExpr;
 import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.render.postgresql.spi.PostgresDialect;
@@ -207,12 +207,25 @@ class PreparedQueryPostgresqlIT {
             assertEquals(1, inserts.batchExecutions());
             assertEquals(2, inserts.batchEntries());
             assertEquals(new UpdateCounts(3, 3, 0, 1), inserts.updateCounts());
+            var preparedOutcome = inserts.batchOutcome().orElseThrow();
+            assertEquals(1, preparedOutcome.invocations().failures());
+            assertEquals(new UpdateCounts(1, 1, 0, 1), preparedOutcome.updateCounts());
+            assertEquals(0, preparedOutcome.unreportedEntries());
+            var preparedInvocations = preparedOutcome.invocations();
+            assertTrue(preparedInvocations.totalNanos() > 0);
+            assertEquals(preparedInvocations.totalNanos(), preparedInvocations.minNanos());
+            assertEquals(preparedInvocations.totalNanos(), preparedInvocations.maxNanos());
             var plain = snapshot.unavailable().get(QueryAnalysis.Reason.NO_SQL);
             assertEquals(1, plain.executions());
             assertEquals(1, plain.failures());
             assertEquals(1, plain.batchExecutions());
             assertEquals(2, plain.batchEntries());
             assertEquals(new UpdateCounts(1, 1, 0, 1), plain.updateCounts());
+            var plainOutcome = plain.batchOutcome().orElseThrow();
+            assertEquals(plain.updateCounts(), plainOutcome.updateCounts());
+            assertEquals(0, plainOutcome.unreportedEntries());
+            assertTrue(plainOutcome.invocations().totalNanos() > 0);
+            assertEquals(plain.invocations(), plainOutcome.invocations());
             var update = assertInstanceOf(QueryAnalysis.Available.class,
                 analyzer.analyze("UPDATE jdbc_observation SET value = ? WHERE id = ?")).pattern();
             assertEquals(new UpdateCounts(1, 2, 0, 0), snapshot.statistics().get(update.id()).updateCounts());
@@ -220,6 +233,48 @@ class PreparedQueryPostgresqlIT {
             assertTrue(unavailable.executions() >= 1);
             assertEquals(0, unavailable.failures());
             assertEquals(new UpdateCounts(0, 1, 0, 0), unavailable.updateCounts());
+        }
+    }
+
+    @Test
+    void reportsUnknownSuccessForRewrittenPostgresqlBatchesAfterClearAndReuse() throws Exception {
+        var analyzer = JdbcDialects.analyzerFor("postgresql", List.of());
+        var insert = "INSERT INTO jdbc_batch_rewrite (id) VALUES (?)";
+        var properties = new Properties();
+        properties.setProperty("user", POSTGRES.getUsername());
+        properties.setProperty("password", POSTGRES.getPassword());
+        properties.setProperty("reWriteBatchedInserts", "true");
+        try (var monitor = new QueryMonitor(new ObservationLog(Path.of("jdbc-batch-rewrite-it.log")), analyzer);
+             var connection = ObservedConnection.wrap(DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties),
+                 monitor);
+             var statement = connection.createStatement();
+             var prepared = connection.prepareStatement(insert)) {
+            statement.executeUpdate("CREATE TEMP TABLE jdbc_batch_rewrite (id integer PRIMARY KEY)");
+
+            prepared.setInt(1, 1);
+            prepared.addBatch();
+            prepared.clearBatch();
+            prepared.setInt(1, 1);
+            prepared.addBatch();
+            prepared.setInt(1, 2);
+            prepared.addBatch();
+            assertArrayEquals(new int[]{Statement.SUCCESS_NO_INFO, Statement.SUCCESS_NO_INFO}, prepared.executeBatch());
+
+            prepared.setInt(1, 3);
+            prepared.addBatch();
+            assertArrayEquals(new long[]{1}, prepared.executeLargeBatch());
+
+            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            var pattern = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(insert)).pattern();
+            var stats = monitor.snapshot().statistics().get(pattern.id());
+            assertEquals(2, stats.executions());
+            assertEquals(2, stats.batchExecutions());
+            assertEquals(3, stats.batchEntries());
+            var outcome = stats.batchOutcome().orElseThrow();
+            assertEquals(0, outcome.unreportedEntries());
+            assertEquals(new UpdateCounts(1, 1, 2, 0), outcome.updateCounts());
+            assertEquals(0, stats.invocations().failures());
+            assertEquals(stats.invocations(), outcome.invocations());
         }
     }
 

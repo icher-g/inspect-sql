@@ -4,10 +4,7 @@ import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryPattern;
 
 import java.time.Instant;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 
 /**
  * An immutable view of the observations processed by one monitor.
@@ -37,30 +34,92 @@ public record QuerySnapshot(
     public record CountedInspection(QueryAnalysis.Inspection inspection, long executions) {
     }
 
-    public record ExecutionStatistics(
-        long executions,
-        long failures,
-        long totalNanos,
-        long minNanos,
-        long maxNanos,
-        Instant firstObservedAt,
-        Instant lastObservedAt,
-        List<CountedInspection> inspections,
-        long omittedInspectionOccurrences,
-        long batchExecutions,
-        long batchEntries,
-        ExecutionDetails.UpdateCounts updateCounts
-    ) {
-        public ExecutionStatistics {
-            inspections = List.copyOf(inspections);
-        }
-
+    /**
+     * Counts and JDBC call durations for a set of invocations.
+     */
+    public record InvocationStatistics(long count, long failures, long totalNanos, long minNanos, long maxNanos) {
         public long successes() {
-            return executions - failures;
+            return count - failures;
         }
 
         public double averageNanos() {
-            return (double) totalNanos / executions;
+            return (double) totalNanos / count;
+        }
+    }
+
+    public record InspectionStatistics(List<CountedInspection> results, long omittedOccurrences) {
+        public InspectionStatistics {
+            results = List.copyOf(results);
+        }
+    }
+
+    /**
+     * Batch-only results for a statistics group. Unreported entries have no classified driver result.
+     */
+    public record BatchOutcome(
+        InvocationStatistics invocations,
+        long entries,
+        long unreportedEntries,
+        UpdateCounts updateCounts
+    ) {
+    }
+
+    public record ExecutionStatistics(
+        InvocationStatistics invocations,
+        Instant firstObservedAt,
+        Instant lastObservedAt,
+        InspectionStatistics inspectionStatistics,
+        UpdateCounts updateCounts,
+        Optional<BatchOutcome> batchOutcome
+    ) {
+        public ExecutionStatistics {
+            Objects.requireNonNull(invocations);
+            Objects.requireNonNull(inspectionStatistics);
+            Objects.requireNonNull(batchOutcome);
+        }
+
+        public long executions() {
+            return invocations.count();
+        }
+
+        public long failures() {
+            return invocations.failures();
+        }
+
+        public long successes() {
+            return invocations.successes();
+        }
+
+        public long totalNanos() {
+            return invocations.totalNanos();
+        }
+
+        public long minNanos() {
+            return invocations.minNanos();
+        }
+
+        public long maxNanos() {
+            return invocations.maxNanos();
+        }
+
+        public double averageNanos() {
+            return invocations.averageNanos();
+        }
+
+        public List<CountedInspection> inspections() {
+            return inspectionStatistics.results();
+        }
+
+        public long omittedInspectionOccurrences() {
+            return inspectionStatistics.omittedOccurrences();
+        }
+
+        public long batchExecutions() {
+            return batchOutcome.map(batch -> batch.invocations().count()).orElse(0L);
+        }
+
+        public long batchEntries() {
+            return batchOutcome.map(BatchOutcome::entries).orElse(0L);
         }
     }
 }

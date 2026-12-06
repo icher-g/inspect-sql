@@ -9,9 +9,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 
-import static io.github.icherg.inspectsql.core.observation.QuerySnapshot.Delivery;
-import static io.github.icherg.inspectsql.core.observation.QuerySnapshot.ExecutionStatistics;
-import static io.github.icherg.inspectsql.core.observation.QuerySnapshot.CountedInspection;
+import static io.github.icherg.inspectsql.core.observation.QuerySnapshot.*;
 
 /**
  * Analyzes one source's JDBC observations on a background worker.
@@ -107,7 +105,9 @@ public final class QueryMonitor implements AutoCloseable {
         return recordExecution(sql, elapsedNanos, failed, ExecutionDetails.UNSPECIFIED);
     }
 
-    /** Offers an observation with optional driver outcome details. */
+    /**
+     * Offers an observation with optional driver outcome details.
+     */
     public boolean recordExecution(String sql, long elapsedNanos, boolean failed, ExecutionDetails details) {
         Objects.requireNonNull(details);
         synchronized (mailbox) {
@@ -175,7 +175,7 @@ public final class QueryMonitor implements AutoCloseable {
                 catalog,
                 copyStatistics(statistics),
                 copyStatistics(unavailable),
-                overflow.executions == 0 ? Optional.empty() : Optional.of(overflow.snapshot()),
+                overflow.invocations.count == 0 ? Optional.empty() : Optional.of(overflow.snapshot()),
                 delivery,
                 diagnostics.writeFailures());
         }
@@ -335,35 +335,54 @@ public final class QueryMonitor implements AutoCloseable {
     private record Observation(String sql, long elapsedNanos, boolean failed, Instant completedAt, ExecutionDetails details) {
     }
 
-    private static final class Statistics {
-        private Map<QueryAnalysis.Inspection, Long> inspectionCounts = Map.of();
-        private long omittedInspectionOccurrences;
-        private long executions;
+    private static final class InvocationTotals {
+        private long count;
         private long failures;
         private long totalNanos;
         private long minNanos = Long.MAX_VALUE;
         private long maxNanos;
-        private long batchExecutions;
-        private long batchEntries;
-        private ExecutionDetails.UpdateCounts updateCounts = ExecutionDetails.UpdateCounts.NONE;
-        private Instant first;
-        private Instant last;
 
         private void add(Observation observation) {
-            executions++;
+            count++;
             if (observation.failed()) {
                 failures++;
             }
             totalNanos += observation.elapsedNanos();
             minNanos = Math.min(minNanos, observation.elapsedNanos());
             maxNanos = Math.max(maxNanos, observation.elapsedNanos());
+        }
+
+        private InvocationStatistics snapshot() {
+            return new InvocationStatistics(count, failures, totalNanos, minNanos, maxNanos);
+        }
+    }
+
+    private static final class Statistics {
+        private final InvocationTotals invocations = new InvocationTotals();
+        private final InvocationTotals batchInvocations = new InvocationTotals();
+        private Map<QueryAnalysis.Inspection, Long> inspectionCounts = Map.of();
+        private long omittedInspectionOccurrences;
+        private long batchEntries;
+        private long unreportedBatchEntries;
+        private UpdateCounts batchUpdateCounts = UpdateCounts.NONE;
+        private UpdateCounts updateCounts = UpdateCounts.NONE;
+        private Instant first;
+        private Instant last;
+
+        private void add(Observation observation) {
+            invocations.add(observation);
             var details = observation.details();
+            var counts = details.updateCounts();
             if (details.kind().isBatch()) {
-                batchExecutions++;
+                batchInvocations.add(observation);
                 batchEntries += details.batchEntries();
+                unreportedBatchEntries += Math.max(0, details.batchEntries() - counts.known() - counts.unknownSuccess() - counts.failed());
+                if (counts != UpdateCounts.NONE) {
+                    batchUpdateCounts = batchUpdateCounts.plus(counts);
+                }
             }
-            if (details.updateCounts() != ExecutionDetails.UpdateCounts.NONE) {
-                updateCounts = updateCounts.plus(details.updateCounts());
+            if (counts != UpdateCounts.NONE) {
+                updateCounts = updateCounts.plus(counts);
             }
             if (first == null || first.isAfter(observation.completedAt())) {
                 first = observation.completedAt();
@@ -385,19 +404,25 @@ public final class QueryMonitor implements AutoCloseable {
                 var executions = inspectionCounts.get(inspection);
                 if (executions != null) {
                     inspectionCounts.put(inspection, executions + 1);
-                } else if (inspectionCounts.size() < MAX_INSPECTIONS_PER_PATTERN) {
-                    inspectionCounts.put(inspection, 1L);
-                } else {
-                    omittedInspectionOccurrences++;
                 }
+                else
+                    if (inspectionCounts.size() < MAX_INSPECTIONS_PER_PATTERN) {
+                        inspectionCounts.put(inspection, 1L);
+                    }
+                    else {
+                        omittedInspectionOccurrences++;
+                    }
             }
         }
 
         private ExecutionStatistics snapshot() {
             var inspections = new ArrayList<CountedInspection>(inspectionCounts.size());
             inspectionCounts.forEach((inspection, count) -> inspections.add(new CountedInspection(inspection, count)));
-            return new ExecutionStatistics(executions, failures, totalNanos, minNanos, maxNanos, first, last,
-                inspections, omittedInspectionOccurrences, batchExecutions, batchEntries, updateCounts);
+            var batchOutcome = batchInvocations.count == 0
+                ? Optional.<BatchOutcome>empty()
+                : Optional.of(new BatchOutcome(batchInvocations.snapshot(), batchEntries, unreportedBatchEntries, batchUpdateCounts));
+            return new ExecutionStatistics(invocations.snapshot(), first, last,
+                new InspectionStatistics(inspections, omittedInspectionOccurrences), updateCounts, batchOutcome);
         }
     }
 }

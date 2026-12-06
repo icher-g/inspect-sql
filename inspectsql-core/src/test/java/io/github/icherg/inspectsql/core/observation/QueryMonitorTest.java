@@ -5,6 +5,9 @@ import io.github.icherg.inspectsql.core.analysis.InspectionResult;
 import io.github.icherg.inspectsql.core.analysis.Parsers;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalyzer;
+import io.github.icherg.inspectsql.core.observation.ExecutionDetails.Kind;
+import io.github.icherg.inspectsql.core.observation.QuerySnapshot.BatchOutcome;
+import io.github.icherg.inspectsql.core.observation.QuerySnapshot.InvocationStatistics;
 import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.parser.postgresql.spi.PostgresSpecs;
 import org.junit.jupiter.api.Test;
@@ -93,6 +96,39 @@ class QueryMonitorTest {
     }
 
     @Test
+    void separatesBatchOutcomesFromIndividualExecutionsOfTheSamePattern() {
+        String sql = "UPDATE example SET value = 1";
+        try (var monitor = new QueryMonitor(new ObservationLog(logDirectory.resolve("diagnostics.log")), analyzer)) {
+            assertTrue(monitor.recordExecution(sql, 10, false,
+                new ExecutionDetails(Kind.UPDATE, null, null, 0, new UpdateCounts(7, 1, 0, 0))));
+            assertTrue(monitor.recordExecution(sql, 20, true,
+                new ExecutionDetails(Kind.UPDATE, "23505", 0, 0, UpdateCounts.NONE)));
+            assertTrue(monitor.awaitProcessed(WAIT));
+            var before = monitor.snapshot().statistics().values().iterator().next();
+            assertTrue(before.batchOutcome().isEmpty());
+
+            assertTrue(monitor.recordExecution(sql, 40, false,
+                new ExecutionDetails(Kind.BATCH, null, null, 2, new UpdateCounts(2, 1, 1, 0))));
+            assertTrue(monitor.recordExecution(sql, 60, true,
+                new ExecutionDetails(Kind.LARGE_BATCH, "23505", 0, 3, new UpdateCounts(0, 1, 0, 1))));
+            assertTrue(monitor.awaitProcessed(WAIT));
+
+            var stats = monitor.snapshot().statistics().values().iterator().next();
+            assertEquals(4, stats.executions());
+            assertEquals(2, stats.failures());
+            assertEquals(130, stats.totalNanos());
+            assertEquals(new InvocationStatistics(4, 2, 130, 10, 60), stats.invocations());
+            assertEquals(new UpdateCounts(9, 3, 1, 1), stats.updateCounts());
+            assertEquals(2, stats.batchExecutions());
+            assertEquals(5, stats.batchEntries());
+            assertEquals(new BatchOutcome(new InvocationStatistics(2, 1, 100, 40, 60), 5, 1,
+                    new UpdateCounts(2, 2, 1, 1)),
+                stats.batchOutcome().orElseThrow());
+            assertTrue(before.batchOutcome().isEmpty());
+        }
+    }
+
+    @Test
     void countsDistinctInspectionResultsPerExecutionWithBoundedRetention() {
         var pattern = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze("SELECT 1")).pattern();
         var inspections = new ArrayList<QueryAnalysis.Inspection>();
@@ -112,6 +148,8 @@ class QueryMonitorTest {
             assertEquals(64, statistics.inspections().size());
             assertEquals(new QuerySnapshot.CountedInspection(inspections.getFirst(), 2), statistics.inspections().getFirst());
             assertEquals(2, statistics.omittedInspectionOccurrences());
+            assertEquals(new QuerySnapshot.InspectionStatistics(statistics.inspections(), 2),
+                statistics.inspectionStatistics());
         }
     }
 

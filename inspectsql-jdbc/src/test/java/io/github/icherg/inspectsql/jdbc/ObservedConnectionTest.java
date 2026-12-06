@@ -2,10 +2,10 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
-import io.github.icherg.inspectsql.core.observation.ExecutionDetails.UpdateCounts;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot.Delivery;
+import io.github.icherg.inspectsql.core.observation.UpdateCounts;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Test;
@@ -250,7 +250,12 @@ class ObservedConnectionTest {
             assertEquals(5, stats.batchExecutions());
             assertEquals(11, stats.batchEntries());
             assertEquals(2, stats.failures());
-            assertEquals(new UpdateCounts(7_000_000_007L, 5, 2, 2), stats.updateCounts());
+            var expectedCounts = new UpdateCounts(7_000_000_007L, 5, 2, 2);
+            assertEquals(expectedCounts, stats.updateCounts());
+            var batchOutcome = stats.batchOutcome().orElseThrow();
+            assertEquals(expectedCounts, batchOutcome.updateCounts());
+            assertEquals(2, batchOutcome.unreportedEntries());
+            assertEquals(stats.invocations(), batchOutcome.invocations());
         }
     }
 
