@@ -76,15 +76,22 @@ through an observed statement return that statement from `getStatement` when
 the driver identifies it as the owner. The wrapper delegates row access and
 closure.
 
-Snapshots include the sum and number of known update counts, including known
-zeros. `execute` returns a boolean, so its update count is unavailable to the
-monitor. Application calls to `getUpdateCount` and `getLargeUpdateCount` go
-straight to the driver. A batch contributes one timed execution and a separate
+Snapshot groups expose call counts and durations through `invocations()`.
+`inspectionStatistics()` contains the findings and the number of omitted
+occurrences. `updateCounts()` reports the known row total and the number of
+known update counts, including zeros. `execute` returns a boolean, so its update
+count is unavailable to the monitor. Application calls to `getUpdateCount` and
+`getLargeUpdateCount` go straight to the driver. A batch contributes one timed execution and a separate
 entry count based on successful `addBatch` calls since the last `clearBatch` or
 batch execution, or the length of the driver count array if it is larger. The
-monitor classifies partial counts carried by `BatchUpdateException` and tracks
-`SUCCESS_NO_INFO` and `EXECUTE_FAILED` separately from known row counts. The row
-total saturates at `Long.MAX_VALUE`.
+monitor classifies partial counts carried by `BatchUpdateException`. When a
+snapshot group contains batches, its `batchOutcome()` contains the entry count,
+batch-only invocation statistics, and batch-only update counts. It
+distinguishes known counts, including zero, successful entries with an unknown
+row count (`SUCCESS_NO_INFO`), and failed entries (`EXECUTE_FAILED`). Entries
+without a classified driver result, such as those missing from a partial count
+array, are reported as unreported. Duration is available at invocation level.
+The known row total saturates at `Long.MAX_VALUE`.
 
 Prepared batches use their SQL template for analysis. Batches submitted through
 `addBatch(String)` are grouped under `NO_SQL`. Unsupported SQL, including DDL

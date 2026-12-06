@@ -2,8 +2,8 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.observation.ExecutionDetails;
 import io.github.icherg.inspectsql.core.observation.ExecutionDetails.Kind;
-import io.github.icherg.inspectsql.core.observation.ExecutionDetails.UpdateCounts;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
+import io.github.icherg.inspectsql.core.observation.UpdateCounts;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
