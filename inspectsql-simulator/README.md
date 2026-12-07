@@ -1,9 +1,9 @@
 # InspectSQL simulator
 
 The simulator runs a small application workload using ordinary JDBC calls.
-It repeats a prepared query, handles an expected database error, and asks the
-database for an execution plan. The default URL enables InspectSQL and uses an
-in-memory H2 database.
+It repeats a prepared query, handles an expected database error, compares two
+equivalent joins, and asks the database for an execution plan. The default URL
+enables InspectSQL and uses an in-memory H2 database.
 
 From the repository root, build and run the simulator:
 
@@ -13,13 +13,18 @@ java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.ja
 ```
 
 The application prints the values `7`, `9`, and `11`, the expected JDBC error,
-and confirmation that the database returned a plan. After it exits, open
-`inspectsql-h2-diagnostics.log` in the working directory. SQM 0.5.1 reports `EXPLAIN` as
-`WARN UNSUPPORTED_SQL`. This confirms that InspectSQL observed a call that
-the database completed successfully. The file is for diagnostic warnings
-and errors. Query statistics exports are a later milestone. Set
-`-Dinspectsql.diagnostics.file=<path>` to send diagnostics from all sources to an
-explicit file. An omitted or blank setting uses `inspectsql-<source>-diagnostics.log`.
+four joined rows for each join spelling, and confirmation that the database
+returned a plan. The simulator then prints the InspectSQL text report to
+standard output. Look for a prepared-query pattern with three successes and one
+failure, a joined pattern with two successes, and JDBC call timings for both.
+The joined pattern reports
+`WILDCARD_PROJECTION`, `ROW_MULTIPLICATION`, and `LARGE_IN_LIST` once per
+execution under the default rule settings.
+
+SQM 0.5.1 reports `EXPLAIN` as `WARN UNSUPPORTED_SQL` in
+`inspectsql-h2-diagnostics.log` in the working directory. Set
+`-Dinspectsql.diagnostics.file=<path>` to select another diagnostics file.
+An omitted or blank setting uses `inspectsql-<source>-diagnostics.log`.
 
 To run the same application without observation, use the native JDBC URL:
 
@@ -27,8 +32,9 @@ To run the same application without observation, use the native JDBC URL:
 java "-Dsimulator.jdbc.url=jdbc:h2:mem:inspectsql_simulator" "-Dinspectsql.diagnostics.file=inspectsql-simulator/target/plain.log" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
 ```
 
-The application prints the same results. With a fresh `plain.log` path, no
-diagnostic file is created by this run. Observed runs append to their log file.
+The application prints the JDBC results. The text report requires an InspectSQL
+URL. With a fresh `plain.log` path, no diagnostic file is created by the native
+run. Observed runs append to their log file.
 
 ## Use PostgreSQL or an existing JDBC application
 

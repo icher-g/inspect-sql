@@ -1,15 +1,16 @@
 package io.github.icherg.inspectsql.jdbc;
 
+import io.github.icherg.inspectsql.core.analysis.QueryInspectors;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
+import io.github.icherg.inspectsql.core.configuration.InspectSqlConfiguration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
+import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 
 import java.nio.file.Path;
 import java.sql.*;
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Properties;
+import java.time.Duration;
+import java.util.*;
 import java.util.logging.Logger;
 
 /**
@@ -35,15 +36,11 @@ public final class InspectSqlDriver implements Driver {
     private static void logStartupFailure(String sourceId) {
         Path path;
         try {
-            path = diagnosticPath();
+            path = diagnosticPath(InspectSqlConfiguration.fromSystemProperties());
         } catch (RuntimeException e) {
             path = null;
         }
         ObservationLog.recordStartupFailure(sourceId, path);
-    }
-
-    synchronized QueryMonitor currentMonitor(String sourceId) {
-        return monitors.get(sourceId);
     }
 
     private static String subprotocol(String url) {
@@ -64,6 +61,50 @@ public final class InspectSqlDriver implements Driver {
         return JDBC_PREFIX + url.substring(PREFIX.length());
     }
 
+    private static QueryMonitor configureMonitor(String sourceId) {
+        InspectSqlConfiguration configuration;
+        Path path;
+        try {
+            configuration = InspectSqlConfiguration.fromSystemProperties();
+            path = diagnosticPath(configuration);
+        } catch (RuntimeException e) {
+            return new QueryMonitor(new ObservationLog(sourceId, null), null);
+        }
+
+        var diagnostics = new ObservationLog(sourceId, path);
+        SqlAnalyzer analyzer;
+        try {
+            analyzer = JdbcDialects.analyzerFor(
+                sourceId,
+                QueryInspectors.configured(configuration, diagnostics::recordInspectorConfigurationFailure));
+        } catch (RuntimeException e) {
+            analyzer = null;
+        }
+        return new QueryMonitor(diagnostics, analyzer);
+    }
+
+    private static Path diagnosticPath(InspectSqlConfiguration configuration) {
+        return configuration.find("inspectsql.diagnostics.file").filter(path -> !path.isBlank())
+            .map(Path::of).orElse(null);
+    }
+
+    synchronized QueryMonitor currentMonitor(String sourceId) {
+        return monitors.get(sourceId.toLowerCase(Locale.ROOT));
+    }
+
+    /** Waits for the active source to process observations accepted before this call. */
+    public boolean awaitProcessed(String sourceId, Duration timeout) {
+        var monitor = currentMonitor(sourceId);
+        return monitor != null && monitor.awaitProcessed(timeout);
+    }
+
+    /**
+     * Returns the observations processed so far for an active JDBC source.
+     */
+    public Optional<QuerySnapshot> snapshot(String sourceId) {
+        return Optional.ofNullable(currentMonitor(sourceId)).map(QueryMonitor::snapshot);
+    }
+
     private synchronized QueryMonitor monitor(String sourceId) {
         if (monitoringStopped) {
             return null;
@@ -80,29 +121,6 @@ public final class InspectSqlDriver implements Driver {
             }
         }
         return monitor;
-    }
-
-    private static QueryMonitor configureMonitor(String sourceId) {
-        Path path;
-        try {
-            path = diagnosticPath();
-        } catch (RuntimeException e) {
-            return new QueryMonitor(new ObservationLog(sourceId, null), null);
-        }
-
-        var diagnostics = new ObservationLog(sourceId, path);
-        SqlAnalyzer analyzer;
-        try {
-            analyzer = JdbcDialects.analyzerFor(sourceId, JdbcInspectors.configured(diagnostics));
-        } catch (RuntimeException e) {
-            analyzer = null;
-        }
-        return new QueryMonitor(diagnostics, analyzer);
-    }
-
-    private static Path diagnosticPath() {
-        var path = System.getProperty("inspectsql.diagnostics.file");
-        return path == null || path.isBlank() ? null : Path.of(path);
     }
 
     private synchronized void stopMonitoring() {
@@ -144,7 +162,8 @@ public final class InspectSqlDriver implements Driver {
         } catch (RuntimeException e) {
             if (monitor == null) {
                 logStartupFailure(sourceId);
-            } else {
+            }
+            else {
                 monitor.recordInstrumentationFailure();
             }
             return driverConnection;

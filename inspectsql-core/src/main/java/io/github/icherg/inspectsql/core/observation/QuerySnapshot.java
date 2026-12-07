@@ -17,12 +17,16 @@ public record QuerySnapshot(
     Map<QueryAnalysis.Reason, ExecutionStatistics> unavailable,
     Optional<ExecutionStatistics> overflow,
     Delivery delivery,
-    long diagnosticWriteFailures
+    long diagnosticWriteFailures,
+    Optional<String> sourceId,
+    Optional<String> analysisRevision
 ) {
     public QuerySnapshot {
         catalog = Map.copyOf(catalog);
         statistics = Map.copyOf(statistics);
         unavailable = Map.copyOf(unavailable);
+        Objects.requireNonNull(sourceId, "sourceId");
+        Objects.requireNonNull(analysisRevision, "analysisRevision");
     }
 
     public record Delivery(long accepted, long processed, long dropped, long abandoned) {

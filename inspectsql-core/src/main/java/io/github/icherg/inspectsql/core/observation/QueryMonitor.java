@@ -20,6 +20,7 @@ public final class QueryMonitor implements AutoCloseable {
     private static final int MAX_INSPECTIONS_PER_PATTERN = 64;
     private final UUID runtimeId;
     private final SqlAnalyzer analyzer;
+    private final String analysisRevision;
     private final Limits limits;
     private final Thread worker;
     private final ObservationLog diagnostics;
@@ -54,6 +55,7 @@ public final class QueryMonitor implements AutoCloseable {
         this.diagnostics = diagnostics;
         this.runtimeId = diagnostics.runtimeId();
         this.analyzer = analyzer;
+        this.analysisRevision = analysisRevision(analyzer);
         if (analyzer == null || limits == null || !limits.isValid()) {
             this.limits = DEFAULT_LIMITS;
             this.worker = null;
@@ -74,6 +76,17 @@ public final class QueryMonitor implements AutoCloseable {
             }
             this.worker = started;
         }
+    }
+
+    private static String analysisRevision(SqlAnalyzer analyzer) {
+        if (analyzer != null) {
+            try {
+                return analyzer.analysisRevision().filter(revision -> !revision.isBlank()).orElse(null);
+            } catch (RuntimeException | LinkageError e) {
+                // A custom analyzer can still process observations without a revision.
+            }
+        }
+        return null;
     }
 
     private static <K> Map<K, ExecutionStatistics> copyStatistics(Map<K, Statistics> source) {
@@ -177,7 +190,9 @@ public final class QueryMonitor implements AutoCloseable {
                 copyStatistics(unavailable),
                 overflow.invocations.count == 0 ? Optional.empty() : Optional.of(overflow.snapshot()),
                 delivery,
-                diagnostics.writeFailures());
+                diagnostics.writeFailures(),
+                Optional.ofNullable(diagnostics.sourceId()),
+                Optional.ofNullable(analysisRevision));
         }
     }
 
