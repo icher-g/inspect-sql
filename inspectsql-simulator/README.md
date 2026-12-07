@@ -21,6 +21,18 @@ The joined pattern reports
 `WILDCARD_PROJECTION`, `ROW_MULTIPLICATION`, and `LARGE_IN_LIST` once per
 execution under the default rule settings.
 
+To generate an interactive report from the same workload, select HTML:
+
+```shell
+java "-Dsimulator.report.format=html" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+```
+
+Open `inspectsql.html` from the working directory in a browser. Search by full
+pattern ID or parameterized SQL, expand a pattern to inspect its structure,
+statistics, and findings, and use **Link to pattern** to bookmark a detail.
+The file works offline. Set `-Dsimulator.report.file=<path>` to choose a
+different output file. Running the simulator again replaces the file.
+
 SQM 0.5.1 reports `EXPLAIN` as `WARN UNSUPPORTED_SQL` in
 `inspectsql-h2-diagnostics.log` in the working directory. Set
 `-Dinspectsql.diagnostics.file=<path>` to select another diagnostics file.
@@ -32,7 +44,7 @@ To run the same application without observation, use the native JDBC URL:
 java "-Dsimulator.jdbc.url=jdbc:h2:mem:inspectsql_simulator" "-Dinspectsql.diagnostics.file=inspectsql-simulator/target/plain.log" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
 ```
 
-The application prints the JDBC results. The text report requires an InspectSQL
+The application prints the JDBC results. Reports require an InspectSQL
 URL. With a fresh `plain.log` path, no diagnostic file is created by the native
 run. Observed runs append to their log file.
 

@@ -8,16 +8,22 @@ import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.render.ansi.spi.AnsiDialect;
 import io.sqm.render.postgresql.spi.PostgresDialect;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
-/** Runs a small read-only workload through the application's configured JDBC URL. */
+/**
+ * Runs a small read-only workload through the application's configured JDBC URL.
+ */
 public final class WorkloadSimulator {
     private static final QueryRenderer RENDERER = new QueryRenderer(new Renderers(Map.of(
         SqlDialectId.ANSI, AnsiDialect::new,
@@ -26,7 +32,8 @@ public final class WorkloadSimulator {
     private WorkloadSimulator() {
     }
 
-    public static void main(String[] args) throws SQLException {
+    public static void main(String[] args) throws SQLException, IOException {
+        var format = ReportFormat.valueOf(System.getProperty("simulator.report.format", "html").toUpperCase(Locale.ROOT));
         var url = System.getProperty("simulator.jdbc.url", "jdbc:inspectsql:h2:mem:inspectsql_simulator");
         var user = System.getProperty("simulator.jdbc.user", "sa");
         var password = System.getenv().getOrDefault("SIMULATOR_JDBC_PASSWORD", "");
@@ -36,7 +43,7 @@ public final class WorkloadSimulator {
             readJoinedValues(connection);
             explainQuery(connection);
         }
-        printReport(url);
+        writeReport(url, format);
     }
 
     private static void readJoinedValues(Connection connection) throws SQLException {
@@ -90,17 +97,30 @@ public final class WorkloadSimulator {
         }
     }
 
-    private static void printReport(String url) throws SQLException {
+    private static void writeReport(String url, ReportFormat format) throws SQLException, IOException {
         if (DriverManager.getDriver(url) instanceof InspectSqlDriver driver) {
             // InspectSQL URLs put the native subprotocol in the third component.
             var sourceId = url.split(":", 4)[2];
             if (!driver.awaitProcessed(sourceId, Duration.ofSeconds(5))) {
                 System.err.println("InspectSQL could not finish processing the workload before the report.");
             }
-            driver.snapshot(sourceId).ifPresent(snapshot -> {
-                System.out.println();
-                System.out.print(QueryReport.from(snapshot, RENDERER).text());
-            });
+            var snapshot = driver.snapshot(sourceId);
+            if (snapshot.isPresent()) {
+                var report = QueryReport.from(snapshot.get(), RENDERER);
+                switch (format) {
+                    case TEXT -> {
+                        System.out.println();
+                        System.out.print(report.text());
+                    }
+                    case HTML -> {
+                        var destination = Path.of(System.getProperty("simulator.report.file", "inspectsql.html"));
+                        Files.writeString(destination, report.html());
+                        System.out.println("InspectSQL report written to " + destination.toAbsolutePath());
+                    }
+                }
+            }
         }
     }
+
+    private enum ReportFormat {TEXT, HTML}
 }

@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -80,6 +81,14 @@ class QueryReportTest {
                 """.formatted(report.runtimeId(), initialRevision, pattern.patternId(), sql), report.text());
             assertFalse(sql.contains("12345"));
             assertFalse(sql.contains("67890"));
+
+            var html = report.html();
+            assertTrue(html.contains("id=\"" + pattern.patternId() + "\""));
+            assertTrue(html.contains("id=\"pattern-search\""));
+            assertTrue(html.contains("<dt>Failed</dt><dd>1</dd>"));
+            assertTrue(html.contains("<dt>Total JDBC time</dt><dd>6.250 ms</dd>"));
+            assertTrue(html.contains("<h4>LARGE_IN_LIST</h4>"));
+            assertFalse(html.contains("67890"));
         }
     }
 
@@ -90,6 +99,7 @@ class QueryReportTest {
             assertTrue(monitor.recordExecution("""
                 WITH recent AS (SELECT id FROM sales.orders)
                 SELECT COUNT(*) FROM recent AS r JOIN sales.customers c ON c.id = r.id
+                JOIN sales."orders<&>" escaped ON escaped.id = r.id
                 WHERE r.id > 812345
                 """, 20, false));
             assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
@@ -101,15 +111,25 @@ class QueryReportTest {
             assertEquals(QueryStructure.StatementKind.SELECT, pattern.structure().statementKind());
             assertEquals(2L, pattern.structure().counts().get("query_blocks"));
             assertEquals(1L, pattern.structure().counts().get("ctes"));
-            assertEquals(1L, pattern.structure().counts().get("joins_with_on"));
+            assertEquals(2L, pattern.structure().counts().get("joins_with_on"));
             assertEquals(1L, pattern.structure().counts().get("where_clauses"));
             assertTrue(pattern.structure().namedReferences().contains(new QueryStructure.TableReference("sales", "customers", "c")));
             assertTrue(report.text().contains("Findings: none retained"));
             assertFalse(report.text().contains("812345"));
+            var reportWithMarkupInSource = new QueryReport(report.runtimeId(), Optional.of("<script>source</script>"),
+                report.analysisRevision(), report.patterns());
+            var html = reportWithMarkupInSource.html();
+            assertTrue(html.contains("&lt;script&gt;source&lt;/script&gt;"));
+            assertTrue(html.contains("sales.orders&lt;&amp;&gt;"));
+            assertTrue(html.contains("No findings retained."));
+            assertFalse(html.contains("orders<&>"));
+            assertFalse(html.contains("<script>source</script>"));
+            assertFalse(html.contains("812345"));
 
             var unavailable = QueryReport.from(monitor.snapshot(), new QueryRenderer(new Renderers(Map.of())));
             assertEquals(pattern.structure(), unavailable.patterns().getFirst().structure());
             assertTrue(unavailable.text().contains("SQL rendering unavailable"));
+            assertTrue(unavailable.html().contains("SQL rendering unavailable."));
         }
     }
 }
