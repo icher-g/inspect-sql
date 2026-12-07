@@ -1,5 +1,6 @@
 package io.github.icherg.inspectsql.core.analysis;
 
+import io.github.icherg.inspectsql.core.configuration.InspectSqlConfiguration;
 import io.sqm.core.InsertStatement;
 import io.sqm.core.QualifiedStarSelectItem;
 import io.sqm.core.SelectQuery;
@@ -97,7 +98,7 @@ class QueryAnalyzerTest {
     }
 
     @Test
-    void runsInspectorsOnOneParsedStatementAndContinuesAfterAnInspectorFails() {
+    void runsBuiltInAndProvidedInspectorsOnOneParseAndContinuesAfterAnInspectorFails() {
         var parserRequests = new AtomicInteger();
         var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, () -> {
             parserRequests.incrementAndGet();
@@ -108,6 +109,7 @@ class QueryAnalyzerTest {
         var secondFinding = new InspectionResult("second-finding");
         var lastFinding = new InspectionResult("last-finding", Map.of("present", true));
         var inspectingAnalyzer = new QueryAnalyzer(POSTGRES, parsers, List.of(
+            new StructuralQueryInspector(),
             new TestInspector("first", statement -> {
                 original.set(statement);
                 return List.of(firstFinding, secondFinding);
@@ -120,13 +122,17 @@ class QueryAnalyzerTest {
                 return List.of(lastFinding);
             })));
 
-        var result = assertInstanceOf(QueryAnalysis.Available.class, inspectingAnalyzer.analyze("SELECT 123456"));
+        var result = assertInstanceOf(QueryAnalysis.Available.class,
+            inspectingAnalyzer.analyze("SELECT 123456 FROM orders CROSS JOIN customers"));
         assertEquals(1, parserRequests.get());
+        var builtIn = result.inspections().getFirst();
+        assertEquals("inspectsql.structure", builtIn.inspectorId());
+        assertEquals("ROW_MULTIPLICATION", builtIn.result().code());
         assertEquals(List.of(new QueryAnalysis.Inspection("first", firstFinding),
             new QueryAnalysis.Inspection("first", secondFinding), new QueryAnalysis.Inspection("last", lastFinding)),
-            result.inspections());
+            result.inspections().subList(1, result.inspections().size()));
         assertEquals(1, result.inspectorFailures());
-        assertEquals(pattern(analyzer, "SELECT ?"), result.pattern());
+        assertEquals(pattern(analyzer, "SELECT ? FROM orders CROSS JOIN customers"), result.pattern());
 
         original.set(null);
         assertEquals(new QueryAnalysis.Unavailable(UNSUPPORTED_SQL), inspectingAnalyzer.analyze("SELECT 'unterminated"));
@@ -148,6 +154,84 @@ class QueryAnalyzerTest {
             collector.collect(pattern.statement()));
         assertEquals(Map.of("wildcard_projections", 0L, "relation_references", 1L),
             collector.collect(pattern(analyzer, "SELECT COUNT(*) FROM sales.orders").statement()));
+    }
+
+    @Test
+    void findsWildcardProjectionsAndCartesianJoinsAcrossQueryBlocks() {
+        var inspectingAnalyzer = new QueryAnalyzer(POSTGRES, PARSERS,
+            List.of(new StructuralQueryInspector()));
+        var result = assertInstanceOf(QueryAnalysis.Available.class, inspectingAnalyzer.analyze("""
+            WITH recent AS (SELECT * FROM orders)
+            SELECT r.*, (SELECT COUNT(*) FROM accounts a CROSS /* JOIN */ JOIN owners o)
+            FROM recent r, addresses d
+            """));
+        assertEquals(List.of("WILDCARD_PROJECTION", "WILDCARD_PROJECTION", "ROW_MULTIPLICATION", "ROW_MULTIPLICATION"),
+            result.inspections().stream().map(inspection -> inspection.result().code()).toList());
+        var wildcard = result.inspections().get(1).result();
+        assertEquals(InspectionResult.Severity.INFO, wildcard.severity());
+        assertEquals(new InspectionResult.Location(InspectionResult.Location.Kind.PROJECTION, 1),
+            wildcard.location().orElseThrow());
+        assertEquals(Map.of("qualified", true), wildcard.evidence());
+        var rowMultiplication = result.inspections().get(2).result();
+        assertEquals(InspectionResult.Severity.WARNING, rowMultiplication.severity());
+        assertEquals(Map.of("hasJoinPredicate", false), rowMultiplication.evidence());
+        assertEquals(new InspectionResult.Location(InspectionResult.Location.Kind.JOIN, 0),
+            rowMultiplication.location().orElseThrow());
+        assertEquals(new InspectionResult.Location(InspectionResult.Location.Kind.JOIN, 1),
+            result.inspections().getLast().result().location().orElseThrow());
+        assertFalse(rowMultiplication.suggestedInvestigation().isBlank());
+    }
+
+    @Test
+    void countsExplicitInEntriesAndTreatsThresholdAsExclusive() {
+        var config = InspectSqlConfiguration.of(Map.of(
+            "inspectsql.inspectors.inspectsql.structure.wildcardProjection", "false",
+            "inspectsql.inspectors.inspectsql.structure.rowMultiplication", "false",
+            "inspectsql.inspectors.inspectsql.structure.inListThreshold", "2"));
+        var lowThreshold = new QueryAnalyzer(POSTGRES, PARSERS, QueryInspectors.configured(config));
+        var sql = """
+            SELECT t.* FROM orders t CROSS JOIN customers c
+            WHERE t.id IN (?, ?) OR t.id NOT IN (1, ?, 987654)
+            OR t.id IN (SELECT id FROM audit_items)
+            OR (t.id, c.id) IN ((1, 2), (3, 4), (5, 6))
+            """;
+        var result = assertInstanceOf(QueryAnalysis.Available.class, lowThreshold.analyze(sql));
+        var uninspected = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(sql));
+        assertTrue(uninspected.inspections().isEmpty());
+        assertEquals(uninspected.pattern().id(), result.pattern().id());
+        assertEquals(2, result.inspections().size());
+        var scalar = result.inspections().getFirst().result();
+        assertEquals("LARGE_IN_LIST", scalar.code());
+        assertEquals(Map.of("entries", 3, "threshold", 2, "negated", true), scalar.evidence());
+        assertEquals(1, scalar.location().orElseThrow().index());
+        assertFalse(scalar.toString().contains("987654"));
+        var rows = result.inspections().getLast().result();
+        assertEquals(Map.of("entries", 3, "threshold", 2, "negated", false), rows.evidence());
+        assertEquals(3, rows.location().orElseThrow().index());
+    }
+
+    @Test
+    void mysqlReportsTheSameRowMultiplicationForCrossJoinAndCommaJoin() {
+        var mysql = new QueryAnalyzer(MYSQL, PARSERS,
+            List.of(new StructuralQueryInspector()));
+        var explicit = assertInstanceOf(QueryAnalysis.Available.class,
+            mysql.analyze("SELECT COUNT(*) FROM orders CROSS JOIN customers"));
+        var comma = assertInstanceOf(QueryAnalysis.Available.class,
+            mysql.analyze("SELECT COUNT(*) FROM orders, customers /* CROSS JOIN */"));
+        assertEquals(explicit.pattern().id(), comma.pattern().id());
+        assertEquals(List.of("ROW_MULTIPLICATION"), explicit.inspections().stream().map(item -> item.result().code()).toList());
+        assertEquals(explicit.inspections(), comma.inspections());
+    }
+
+    @Test
+    void skipsLateralAndPredicateJoinsWhenInspectingForRowMultiplication() {
+        var inspectingAnalyzer = new QueryAnalyzer(POSTGRES, PARSERS, List.of(new StructuralQueryInspector()));
+        var result = assertInstanceOf(QueryAnalysis.Available.class, inspectingAnalyzer.analyze("""
+            SELECT a.id FROM orders a
+            CROSS JOIN LATERAL (SELECT b.id FROM customers b WHERE b.id = a.id) c
+            JOIN addresses d ON d.id = c.id
+            """));
+        assertTrue(result.inspections().isEmpty());
     }
 
     @Test

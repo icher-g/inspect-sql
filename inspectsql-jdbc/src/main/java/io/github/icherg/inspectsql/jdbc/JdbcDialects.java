@@ -34,7 +34,7 @@ final class JdbcDialects {
     private JdbcDialects() {
     }
 
-    static QueryAnalyzer analyzerFor(String subprotocol, List<QueryInspector> inspectors) {
+    static QueryAnalyzer analyzerFor(String subprotocol, List<? extends QueryInspector> inspectors) {
         var candidate = SqlDialectId.of(subprotocol);
         var dialect = PROFILES.containsKey(candidate) ? candidate : SqlDialectId.ANSI;
         return new QueryAnalyzer(new DialectProfile(dialect, PROFILES.get(dialect).settingsKey()), PARSERS, inspectors);

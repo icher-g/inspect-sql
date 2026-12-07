@@ -12,12 +12,7 @@ import io.sqm.core.utils.HashUtils;
 import io.sqm.json.SqmJsonMixins;
 import io.sqm.parser.spi.ParseContext;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 
 import static io.github.icherg.inspectsql.core.analysis.QueryAnalysis.Reason.*;
 
@@ -27,6 +22,8 @@ import static io.github.icherg.inspectsql.core.analysis.QueryAnalysis.Reason.*;
 public final class QueryAnalyzer implements SqlAnalyzer {
     private static final String FINGERPRINT_VERSION = "v1";
     private static final String HINTED_FINGERPRINT_VERSION = "v2";
+    // Bump when the implementation of query analysis changes.
+    private static final String ANALYSIS_REVISION = "1";
     private static final ObjectWriter FINGERPRINT_WRITER =
         SqmJsonMixins.configure(JsonMapper.builder()
                 .addModule(new Jdk8Module())
@@ -55,6 +52,11 @@ public final class QueryAnalyzer implements SqlAnalyzer {
             }
         }
         this.inspectors = Collections.unmodifiableMap(byId);
+    }
+
+    @Override
+    public Optional<String> analysisRevision() {
+        return Optional.of(ANALYSIS_REVISION);
     }
 
     @Override
@@ -97,12 +99,12 @@ public final class QueryAnalyzer implements SqlAnalyzer {
         if (inspectors.isEmpty()) {
             return new QueryAnalysis.Available(pattern);
         }
-
         var inspections = new ArrayList<QueryAnalysis.Inspection>();
         int failures = 0;
         for (var entry : inspectors.entrySet()) {
             try {
-                var results = entry.getValue().inspect(statement);
+                var inspector = entry.getValue();
+                var results = inspector.inspect(statement);
                 for (var result : results) {
                     inspections.add(new QueryAnalysis.Inspection(entry.getKey(), result));
                 }

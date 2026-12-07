@@ -8,9 +8,10 @@ structures that deserve investigation. A query catalog gives each parameterized
 structure a stable ID. Reports link it to SQM-derived findings, relation usage,
 execution statistics, and recent notable events.
 
-The planned inspection workflow starts with a self-contained HTML report and
-offers JSON for automation. Applications choose where and when to export reports
-and can enable concise, rate-limited SLF4J records for notable events.
+The planned driver-owned reporter writes a text report to stdout on graceful
+shutdown. Deployment settings select periodic output, a file destination,
+HTML, or JSON. The application enables observation through its JDBC URL.
+See the [reporting design](docs/first-release-design.md#deployment-configuration).
 
 ## Status
 
@@ -18,7 +19,9 @@ The core analyzes SQL using a supplied SQM dialect profile. It returns a stable
 pattern ID and a normalized SQM statement for diagnostics and report rendering.
 The analysis fixtures cover PostgreSQL and MySQL. The JDBC driver observes
 statement and prepared-statement executions through a JDBC URL prefix and builds
-an immutable snapshot. Report exports are an upcoming milestone.
+an immutable snapshot. The text report shows each pattern's SQL, execution
+counts, JDBC call timings, and findings. The simulator currently formats and
+prints that snapshot explicitly.
 
 ```java
 var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new));
@@ -47,22 +50,86 @@ For reports that explicitly allow original SQL, construct the renderer with
 from the selected observation. The original text includes its inline literals.
 JDBC bind values are separate from the SQL text.
 
+### Structural findings
+
+The built-in query inspector flags bare or qualified wildcard projections,
+potential row multiplication in Cartesian joins, and explicit `IN` or
+`NOT IN` lists above the configured number of entries. `COUNT(*)` does not
+trigger a finding. A row in a tuple list counts as one entry.
+
+Standalone callers can create an `InspectSqlConfiguration` from their
+application settings and pass the enabled built-in inspectors to `QueryAnalyzer`.
+
+```java
+var configuration = InspectSqlConfiguration.of(Map.of(
+    "inspectsql.inspectors.inspectsql.structure.inListThreshold", "50",
+    "inspectsql.inspectors.inspectsql.structure.wildcardProjection", "false"));
+var analyzer = new QueryAnalyzer(profile, parsers, QueryInspectors.configured(configuration));
+```
+
+Import `InspectSqlConfiguration` from `io.github.icherg.inspectsql.core.configuration`.
+You can also pass an explicit list of inspectors to `QueryAnalyzer`.
+The two-argument constructor runs parsing and normalization with an empty list.
+
+| Structural inspector key | Default |
+| --- | --- |
+| `wildcardProjection` | `true` |
+| `rowMultiplication` | `true` |
+| `largeInList` | `true` |
+| `inListThreshold` | `100` |
+
+The threshold is a nonnegative integer. Missing or invalid values use the
+inspector's defaults. Prefix the keys with
+`inspectsql.inspectors.inspectsql.structure.`, for example
+`-Dinspectsql.inspectors.inspectsql.structure.inListThreshold=50` with JDBC.
+JDBC logs invalid settings or unknown inspector IDs as
+`INVALID_INSPECTOR_CONFIGURATION`.
+
+Build a report from a `QueryMonitor.snapshot()` or, in a JDBC application,
+retrieve the snapshot from the registered driver. The snapshot shows
+observations processed by the background worker at the time of the call.
+Use a `QueryRenderer` with the matching SQM dialect as in the example above.
+
+```java
+var driver = (InspectSqlDriver) DriverManager.getDriver(inspectSqlUrl);
+var renderer = new QueryRenderer(renderers);
+driver.snapshot("postgresql")
+    .map(snapshot -> QueryReport.from(snapshot, renderer))
+    .map(QueryReport::text)
+    .ifPresent(System.out::print);
+```
+
+`QueryReport` is in `io.github.icherg.inspectsql.core.report`. Each pattern
+includes normalized SQL and a summary of its SQM structure, even when no
+findings were observed. The text view shows total, successful, and failed
+executions alongside total, average, minimum, and maximum JDBC call time in
+milliseconds. Each finding includes severity, a structural location
+where available, safe evidence, and a suggested investigation. Built-in
+locations are zero-based positions among nodes of that kind in SQM traversal
+order. Comma joins and `CROSS JOIN` share a structural finding when they
+represent the same Cartesian join. The rule skips joins to lateral inputs,
+including SQL Server `CROSS APPLY`. Its evidence describes the join shape.
+Use filters and input cardinalities to assess the actual row count.
+
+Each source snapshot carries one revision number for the analyzer implementation.
+Within the snapshot, counts are per pattern and distinct finding. Different
+evidence or locations get separate counts. Each pattern retains up to 64 distinct
+findings and reports omitted occurrences.
+
 ### Query inspectors
 
-A `QueryInspector` is one check on a parsed SQM `Statement`. To supply checks
-directly, pass a list to `new QueryAnalyzer(profile, parsers, inspectors)`.
-The analyzer parses each statement once and gives the same parsed tree to
-each enabled inspector. An inspector returns a list of `InspectionResult`
-values, each with a code and optional scalar evidence. `QueryAnalysis.Available`
-includes the results and their inspector IDs. The snapshot counts executions
-for each distinct result per retained query pattern.
+A `QueryInspector` checks a parsed SQM `Statement`. The analyzer reads the
+supplied list at construction and gives each inspector the same parsed
+tree. An inspector returns a list of `InspectionResult` values with codes and
+optional scalar evidence. `QueryAnalysis.Available` includes the results with
+their inspector IDs.
 
-For JDBC, register provider classes with public no-argument constructors in
-`META-INF/services/io.github.icherg.inspectsql.core.analysis.QueryInspector`.
-Enable their IDs with `-Dinspectsql.inspectors=id1,id2` when starting the
-application. Each monitor reads the enabled list when it starts. Omit the
-property or leave it blank to run without inspectors. InspectSQL currently
-ships no built-in inspectors.
+`QueryInspectors.configured` selects enabled built-ins from the comma-separated
+`inspectsql.inspectors` setting. It defaults to `inspectsql.structure`.
+An empty value disables all inspectors. JDBC reads InspectSQL system properties
+into an `InspectSqlConfiguration` when each source monitor starts. Embedded
+applications can supply their own `QueryInspector` instances in the analyzer's
+list.
 
 ## JDBC observation
 

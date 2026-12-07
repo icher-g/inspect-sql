@@ -4,20 +4,22 @@ Status: proposed implementation plan. Target: `0.1.0`.
 
 ## Outcome
 
-A developer enables InspectSQL in the application's PostgreSQL connection
-configuration, runs ordinary JDBC code, and opens an offline HTML report to
-explore the workload. They can find a pattern by SQL,
-relation, or query ID and see its parameterized SQL, SQM-derived structure,
-findings, observed execution statistics, and recent notable events together.
-The same snapshot is available as versioned JSON for automated analysis.
+A deployer adds InspectSQL to the runtime classpath and enables it through the
+application's JDBC URL. InspectSQL collects observations and writes reports
+automatically. The default is one text report to stdout on graceful shutdown.
+A service can configure periodic output to a destination such as an offline
+HTML file. The HTML report lets users search by SQL, relation, or query ID and
+see parameterized SQL, SQM structure, findings, execution statistics, and
+recent notable events. Versioned JSON supports automated analysis.
 
 The standalone SQM analyzer and the Statement and PreparedStatement execution
 paths are implemented.
 See the [simulator](../inspectsql-simulator/README.md) for JDBC URL configuration
 and the [integration suite](../inspectsql-it/README.md) for the PostgreSQL test.
 See [JDBC observation](../README.md#jdbc-observation) for execution coverage,
-update-count semantics, and delegation boundaries. Later milestones cover
-workload analytics and reporting.
+update-count semantics, and delegation boundaries. The current simulator
+explicitly formats a snapshot. Automatic driver-owned reporting is planned
+in milestone 4.
 
 ## Scope and decisions
 
@@ -30,11 +32,11 @@ workload analytics and reporting.
 - Counts, failures, total/min/max/average duration, and known update counts.
 - A bounded query catalog with stable pattern IDs and statistics per runtime,
   source, and pattern.
-- Initial rules: wildcard projection, explicit Cartesian join, large IN list.
+- Initial rules: wildcard projection, row multiplication in Cartesian joins, large IN list.
 - A relation inventory and rankings based on observed workload, backed by SQM
   structure and aggregated execution statistics.
-- Self-contained HTML and JSON snapshots, with optional text summaries and
-  rate-limited SLF4J records for notable events.
+- Automatic text, HTML, or JSON reports controlled by deployment settings,
+  with optional rate-limited SLF4J records for notable events.
 - No bind capture, result-set instrumentation, percentiles, N+1 detection,
   dashboard, plan collection, query enforcement, or SQL rewriting.
 
@@ -47,7 +49,7 @@ execution observation must survive unsupported SQL, including DDL.
 | Module | Responsibility |
 | --- | --- |
 | `inspectsql-core` | Configuration, execution events, bounded processing, SQM adapter, query catalog, workload analytics, notable events, snapshots, lifecycle, reporting |
-| `inspectsql-jdbc` | Discoverable JDBC driver, internal connection and statement wrappers, and execution capture |
+| `inspectsql-jdbc` | Discoverable JDBC driver, internal connection and statement wrappers, execution capture, and reporting lifecycle wiring |
 | `inspectsql-simulator` | Runnable JDBC workload for checking connection wiring and diagnostics |
 | `inspectsql-it` | Opt-in PostgreSQL tests with Testcontainers |
 
@@ -72,7 +74,7 @@ Application or pool -> InspectSQL JDBC driver -> connection/statement -> Postgre
                       query catalog + source statistics
                               + notable events
                                       |
-                         joined snapshot -> HTML / JSON
+                         joined snapshot -> configured text / HTML / JSON output
                          optional concise event logging
 ```
 
@@ -154,9 +156,10 @@ option is the default. If rendering fails, keep the available catalog data.
 Normalized SQL can still reveal identifiers. Configured capture limits apply
 before the analyzer runs.
 
-Each monitor calls one `SqlAnalyzer`. `QueryAnalyzer` parses once, derives the
-normalized pattern, and passes the original read-only SQM statement to the
-configured `QueryInspector` instances. Each returns zero or more results with a
+Each monitor calls one `SqlAnalyzer`. `QueryAnalyzer` receives its inspectors
+as a list. It parses once, derives the normalized
+pattern, and passes the original read-only SQM statement to each configured
+`QueryInspector`. Each returns zero or more results with a
 stable code and safe scalar evidence. `QueryAnalysis.Available` carries each
 result with its inspector ID. The monitor counts the executions in which each
 distinct result appeared. Results with different evidence can share a pattern
@@ -165,16 +168,27 @@ per pattern and counts omitted result occurrences. Runtime inspector failures
 write `INSPECTOR_FAILED` and allow the remaining checks and execution statistics
 to proceed.
 
-JDBC reads the comma-separated IDs in `inspectsql.inspectors` when the monitor
-starts. Java service providers supply the available inspectors. The default
-list is empty. Missing or broken providers produce an
+JDBC takes a snapshot of system properties through `InspectSqlConfiguration`
+when the monitor starts. The comma-separated IDs in `inspectsql.inspectors`
+select from the built-in inspector registry. The default list contains
+`inspectsql.structure`. Inspectors read their own settings from that same
+configuration and supply defaults. Unknown IDs or invalid values produce an
 `INVALID_INSPECTOR_CONFIGURATION` warning and leave query capture running.
 
 For structural counts, register the names and node matchers that a feature needs.
-A `StructureCollector` runs them over one SQM visitor pass. For example, a
-`wildcard_projections` counter matches bare and qualified projection stars. A
-report rule can flag a positive count while excluding `COUNT(*)`. Add richer
-findings for locations and relation usage when their consumers are implemented.
+A `StructureCollector` runs them over one SQM visitor pass. The built-in
+`QueryInspector` reports wildcard projections, row multiplication in Cartesian
+joins, and large IN lists. Its findings carry severity, structural locations, scalar
+evidence, and suggested investigations. The source snapshot reports the analyzer
+implementation's revision number. SQM represents comma joins and `CROSS JOIN`
+with the same node.
+The inspector visits that node and skips joins to lateral inputs.
+
+The source snapshot and text report carry one analysis revision and retain
+distinct finding counts by pattern. `QueryReport` joins those counts to rendered
+SQL and an SQM structural summary, including for patterns with zero findings.
+The text view shows normalized SQL, execution counts, JDBC call timings, and
+findings. The report data model exposes the structural summary.
 
 Use bounded cache entries keyed by SQL plus analysis configuration. Cache
 unsupported results too, subject to the same bounds. Retain normalized SQM trees
@@ -189,8 +203,8 @@ Count execution failures and analysis failures independently.
 
 | Dataset | Identity and contents | Update behavior |
 | --- | --- | --- |
-| Query catalog | Pattern ID, dialect, parameterized SQL, SQM structure, analysis revision, structural findings | Add per distinct retained pattern. Refresh the analysis if its revision changes. |
-| Execution statistics | Runtime ID, source ID, pattern ID, first/last observation, counts, failures, timing and update counts | Aggregate processed executions. Variant-level findings carry observed occurrence counts for that source and revision. |
+| Query catalog | Pattern ID, dialect, parameterized SQL, SQM structure | Add per distinct retained pattern. |
+| Execution statistics | Runtime ID, source ID, pattern ID, first/last observation, counts, failures, timing and update counts | Aggregate processed executions. Variant-level findings carry observed occurrence counts under the source snapshot's analysis revision. |
 | Notable events | Timestamp, runtime and source IDs, event kind, optional pattern ID, and safe details such as duration or SQLState | Record selected slow executions and execution failures under configurable limits. |
 
 Use a runtime instance ID and a source ID distinct from the pattern ID. Identical
@@ -233,7 +247,7 @@ dropped event's query identity is known.
 | View | First-release insight | Evidence and limits |
 | --- | --- | --- |
 | Query pattern | Statement kind, relations and aliases, read/write roles, column use in projections, joins, filters, grouping and ordering where identifiable, plus CTEs, nested queries, and row-limit shape | SQM structure. Preserve unresolved column references as unresolved. Physical access behind views and procedures is outside this inventory. |
-| Findings | Wildcard projections, explicit Cartesian joins, large explicit `IN` lists | Show the observed structure, why it may matter, and what to check. Plans, indexes, selectivity, and rows read require additional evidence. |
+| Findings | Wildcard projections, possible row multiplication in Cartesian joins, large explicit `IN` lists | Show the observed structure, why it may matter, and what to check. Plans, indexes, selectivity, and rows read require additional evidence. |
 | Workload rankings | Most frequent patterns, highest cumulative or average execution duration, failure counts, or finding severity | Use processed observations in the retained statistics. Show first/last observation and loss counters. |
 | Relation inventory | Patterns reading or modifying each identifiable relation, with links to those patterns and their associated executions and cumulative duration | Count a pattern once per relation even when it appears under several aliases. A query's full duration contributes to each referenced relation's associated total. Relation durations cannot be added to recover workload duration. |
 
@@ -244,8 +258,9 @@ limit omits. Distinguish relations named in SQL from derived tables and CTE alia
 
 Findings have stable rule IDs, severity, explanation, structural location where
 available, and evidence such as a threshold. Rules are configurable and advisory.
-Exclude COUNT(*) from wildcard projection. Flag explicit CROSS JOIN initially;
-do not claim to prove every implicit Cartesian product. Large IN-list detection
+Exclude COUNT(*) from wildcard projection. The row multiplication rule flags
+non-lateral Cartesian join nodes, including comma joins and `CROSS JOIN`.
+Filters can constrain the resulting row combinations. Large IN-list detection
 counts explicit entries, with a configurable threshold.
 
 Related query families, time trends, and request-level analytics such as
@@ -290,25 +305,18 @@ InspectSQL | source=postgresql | dialect=postgresql
 Processed=120 | dropped=0 | analysis unavailable=0
 Statistics: processed observations retained since the timestamps shown
 
-Pattern pg:v1:8c2a... | executions=120 | failures=0
-Execution time: total=960ms | avg=8ms | min=2ms | max=35ms
-
+Pattern pg:v1:8c2a...
 SELECT *
 FROM orders AS o
 CROSS JOIN customers AS c
 WHERE o.status = ?;
 
-Structure:
-  SELECT; relations: orders(o), customers(c)
-  projection: wildcard
-  join: CROSS JOIN customers(c); no join predicate
-  filter: orders(o).status = parameter
-  grouping: none; ordering: none; SQL row limit: absent
-
+Executions | total=120 | succeeded=120 | failed=0
+JDBC time | total=960.000 ms | avg=8.000 ms | min=2.000 ms | max=35.000 ms
 Findings:
-  CROSS_JOIN [warning] at join[0] | observed in 120 executions
-    Every qualifying orders row may combine with every customers row.
-    Check whether a relationship predicate was intended.
+  ROW_MULTIPLICATION [warning] at join[0] | observed in 120 executions
+    The join can form a Cartesian product before filters are applied.
+    Check which filters constrain the row combinations and whether the expected row count is intentional.
   WILDCARD_PROJECTION [info] at projection[0] | observed in 120 executions
     All columns are requested. Review whether explicit columns would suffice.
 
@@ -343,8 +351,8 @@ as a fallback.
 Capture execution failures and calls above a configured duration threshold in a
 bounded recent-event buffer. Keep event retention, event evictions, and log
 suppression visible as separate counters so they are distinguishable from lost
-execution observations. The catalog contains structural findings once per
-pattern and analysis revision. Newly discovered findings and analysis failures
+execution observations. The source snapshot counts structural findings per
+pattern under its analysis revision. Newly discovered findings and analysis failures
 may become event kinds later if there is a use case for alerting on them.
 
 Optional SLF4J logging emits a concise record for a selected notable event.
@@ -360,64 +368,57 @@ Aggregate every processed execution even when a notable event is evicted or its
 log record is suppressed. The application controls the log file, routing, and
 rotation through its logging backend.
 
-### Where output goes
+### Deployment configuration
 
-Configuration is programmatic in the framework-independent MVP. Users explicitly
-choose report file or stream destinations and triggers. Diagnostic logging has
-its own file setting. The PostgreSQL example writes a final HTML
-report and a JSON export from the same snapshot to documented paths.
+Keep the native JDBC driver on the runtime classpath, add `inspectsql-jdbc`,
+and set the application's JDBC URL to `jdbc:inspectsql:<subprotocol>:...`.
+If the connection pool requires an explicit driver class, set it to
+`io.github.icherg.inspectsql.jdbc.InspectSqlDriver`.
+The driver starts observation and automatic reporting on the first observed
+connection. Changing the JDBC URL and deployment settings is sufficient for
+an existing application that uses a JDBC URL.
 
-| Destination | Behavior |
-| --- | --- |
-| File path | HTML or JSON. Safely replace the latest snapshot using a temporary sibling file. |
-| Caller-supplied stream/writer | Text or JSON, including stdout. The caller retains ownership of the stream. |
-| SLF4J logger | Selected notable events through `io.github.icherg.inspectsql.events`. Configure independently of snapshot exports. |
-| Custom report consumer | Receives immutable report data for application-controlled storage or presentation |
+At startup the driver reads JVM system properties through
+`InspectSqlConfiguration`. Use the same configuration snapshot for source
+monitors and the report worker for the life of that driver runtime. A future
+configuration file can supply the same keys through `InspectSqlConfiguration`.
+The snapshot API supports application-controlled inspection and export.
 
-Apply the report view to an immutable snapshot before formatting and writing it.
-Each file contains one complete report. Run scheduled and shutdown output on a
-reporting worker with bounded pending work so a slow destination cannot stall
-analysis or application queries. A full event logging queue drops log records
-and increments a separate counter. On-demand export can write on the caller's
-thread. Count output failures and sanitize internal error messages.
+| JVM property | Default | Behavior |
+| --- | --- | --- |
+| `inspectsql.report.enabled` | `true` | Controls automatic output independently of observation. |
+| `inspectsql.report.destination` | `stdout` | Selects `stdout`, `stderr`, or `file`. |
+| `inspectsql.report.file` | Unset | Supplies the path for a file destination. Relative paths resolve from the process working directory. |
+| `inspectsql.report.format` | `text` | Selects `text`, `html`, or `json`. Standard streams support text and JSON. |
+| `inspectsql.report.interval` | Unset | A positive ISO-8601 duration enables periodic output. |
+| `inspectsql.report.on-close` | `true` | Writes a final report when the runtime closes gracefully. |
 
-### User controls
+The default opt-in URL produces a text report on graceful shutdown. A
+long-running service can refresh an HTML file every minute by passing these
+JVM options to its existing launcher.
 
-The proposed Java configuration schedules an HTML report and supplies a slow
-execution threshold. Event logging is disabled unless explicitly enabled.
-
-```java
-var reporting = ReportingConfig.builder()
-    .destination(ReportDestination.file(Path.of("reports/inspectsql.html")))
-    .format(ReportFormat.HTML)
-    .interval(Duration.ofSeconds(30))
-    .reportOnClose(true)
-    .maxPatterns(50)
-    .sortBy(QuerySort.TOTAL_EXECUTION_TIME)
-    .includeNormalizedSql(true)
-    .includeOriginalSql(false)
-    .includeStructure(true)
-    .minimumFindingSeverity(Severity.INFO)
-    .build();
-
-var notableEvents = NotableEventsConfig.builder()
-    .slowThreshold(Duration.ofMillis(250))
-    .maxRecentEvents(200)
-    .build();
+```text
+-Dinspectsql.report.destination=file
+-Dinspectsql.report.file=reports/inspectsql.html
+-Dinspectsql.report.format=html
+-Dinspectsql.report.interval=PT1M
 ```
 
-Expose the following explicit controls:
+Validate destination, format, and triggers at startup. Invalid reporting
+settings disable report output for the runtime and produce a value-free
+diagnostic. JDBC observation continues. Diagnostic logging uses
+`inspectsql.diagnostics.file` independently. Optional notable-event logging
+uses the application's SLF4J routing and is enabled separately through
+configuration.
 
-- Destination and supported format. Validate incompatible combinations at startup.
-- Periodic interval (disabled by default), on-demand report generation, and an
-  opt-in final report on close. Periodic reports show current retained statistics,
-  not deltas. On-demand reporting sees processed events; a bounded flush operation
-  is required when the caller needs all previously accepted work included.
+Report settings also control the view.
+
 - Pattern limit, ordering by total time/average time/count/finding severity,
   source selection, and optional findings-only filtering. Default view includes
   patterns without findings. Finding severity filters findings, not query statistics.
-- Inclusion of normalized SQL and structural summaries, both enabled by default
-  for configured reports; output-size limits and explicit truncation markers.
+- Inclusion of normalized SQL and structural summaries, output-size limits,
+  and explicit truncation markers. The text view prioritizes SQL, execution
+  counts, JDBC timings, and findings. HTML and JSON include the structural summary.
 - Hint display in parameterized SQL. The default marks removed hints. The report
   can also remove hints silently or preserve their rendered contents.
 - Opt-in display of the original SQL for an individual observation, including
@@ -442,11 +443,22 @@ Prepared SQL text contains placeholders. Displaying actual JDBC bind values
 requires a separate opt-in capture policy and a per-execution value list. Keep
 that data with the observation when bind capture is added.
 
-Start with one scheduled snapshot destination per runtime. Export the same
-snapshot on demand in another format and configure the event logger independently.
-File replacement must leave the previous report intact on failure. Document the
-filesystem requirements for atomic replacement. Historical storage and rotating
-report files are later work.
+### Automatic output
+
+Use one destination and one reporting worker per driver runtime. Each output
+cycle takes an immutable snapshot from each active source and writes one
+report with source identities and separate per-source statistics. Periodic
+reports contain the current retained totals. A file contains the latest
+complete report. Write it to a temporary sibling and replace the destination
+atomically, preserving the previous file if replacement fails. Standard streams
+receive complete reports and remain open.
+
+Coalesce overdue periodic requests and serialize writes to the destination.
+A final report takes priority over any queued periodic request.
+Keep formatting and I/O off the observation and JDBC execution threads.
+Count output failures and report them through value-free diagnostics. Event
+logging has its own bounded queue and drop counter. Historical storage and
+rotating report files are later work.
 
 ### Lifecycle and ownership
 
@@ -455,12 +467,14 @@ pool owns its JDBC resources. Connection and statement close operations continue
 to delegate normally. Closing the runtime stops observation while wrapped JDBC
 calls continue to delegate.
 
-Make close idempotent: stop accepting events, drain within a configured deadline,
-account for abandoned queued events, request final reporting, and stop owned
-workers. Define the race between submission and close so every event is accepted
-or counted as dropped. A stuck parser or reporter must not make shutdown wait
-indefinitely. Maximum input size bounds retained input but does not establish a
-hard parser CPU timeout; investigate SQM behavior and document that limit.
+On driver deregistration or graceful JVM shutdown, stop scheduling periodic
+reports and stop accepting observations. Drain accepted work within the shutdown
+budget. When final output is enabled, take the final snapshot before discarding
+source state and wait for publication within the remaining budget. Record any
+abandoned observations or unfinished output. Close is
+idempotent, and every execution offered during close is either accepted or
+counted as dropped. Maximum input size bounds retained input. Parser timeouts
+depend on SQM behavior.
 
 ## Implementation milestones
 
@@ -514,15 +528,19 @@ tests verify PostgreSQL failures, updates, and partial batch behavior.
 - Implement the three initial rules and configuration thresholds.
 - Add the relation inventory and workload rankings.
 - Build the joined snapshot and its offline HTML and versioned JSON formats.
-  Add the compact text view and configurable on-demand, periodic, and final output.
+  Wire the driver to publish a text report on graceful shutdown by default
+  and support configuration-only destination, format, and periodic output.
+- Use the same driver-owned reporting path in the workload simulator.
 - Add the bounded notable-event buffer and optional rate-limited SLF4J output.
 - Attach safe structural evidence and observed occurrence counts to findings.
   Test literal-dependent finding differences within one fingerprint.
 - Verify sanitization, HTML escaping, reference integrity under eviction and
   filtering, and log suppression under repeated failures.
 
-Done when a user can search the offline report for a logged ID and see its
-parameterized SQL, structure, findings, statistics, and recent events. The JSON
+Done when an application that executes ordinary JDBC calls produces its default
+report by changing only deployment configuration. A user can search the offline
+report for a logged ID and see its parameterized SQL, structure, findings,
+statistics, and recent events. The JSON
 export contains the equivalent data and validates that every ID resolves within
 the snapshot. Distinctive secret markers stay out of default output.
 
@@ -532,9 +550,9 @@ the snapshot. Distinctive secret markers stay out of default output.
 - Add schema/seed SQL and a Java main with local/environment configuration.
 - Execute repeated parameterized SELECTs, literal variants, wildcard projection,
   CROSS JOIN, a large IN list, updates/batches, and one intentional SQL error.
-- Drain and export `inspectsql.html` and `inspectsql.json` from the same final
-  snapshot to the documented example output directory. Print their paths and
-  close application-owned JDBC resources.
+- Run the same application with launch settings that select automatic final
+  output as `inspectsql.html` or `inspectsql.json`. Document the output paths.
+  The application closes its JDBC resources and the driver publishes the report.
 - Extend the Testcontainers integration suite under `mvn -Ppostgresql-it verify`.
   The default `mvn verify` must remain independent of Docker.
 
@@ -567,6 +585,9 @@ Done when the release gates below pass and a release artifact can be reproduced.
 - Unsupported SQL retains basic execution observations without leaking its text.
 - Slow/failing reporters do not stall processing; analysis failures remain isolated.
 - Close is idempotent and bounded, and accounts for unfinished work.
+- A plain JDBC application produces the default stdout report on graceful
+  shutdown after opting in through its URL. Configuration alone can switch to
+  a periodic file report or disable output. A native JDBC URL has no report.
 - Sanitization tests cover SQL literals, comments/hints, and database/parser errors.
 - Benchmarks and measurement limitations accompany the release.
 - The documented real-database example runs end to end.

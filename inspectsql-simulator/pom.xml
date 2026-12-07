@@ -13,7 +13,16 @@
             <groupId>io.github.icher-g</groupId>
             <artifactId>inspectsql-jdbc</artifactId>
             <version>${project.version}</version>
-            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-render-ansi</artifactId>
+            <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.icher-g</groupId>
+            <artifactId>sqm-render-postgresql</artifactId>
+            <version>${sqm.version}</version>
         </dependency>
         <dependency>
             <groupId>com.h2database</groupId>

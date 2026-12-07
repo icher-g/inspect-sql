@@ -40,7 +40,9 @@ public final class ObservationLog {
         this(null, path);
     }
 
-    /** Creates a batched log whose default path and entries identify the source. */
+    /**
+     * Creates a batched log whose default path and entries identify the source.
+     */
     public ObservationLog(String sourceId, Path path) {
         this.sourceId = logSource(sourceId);
         this.path = logPath(this.sourceId, path);
@@ -100,7 +102,13 @@ public final class ObservationLog {
         return runtimeId;
     }
 
-    /** Records an unavailable or invalid inspector configuration without exposing provider details. */
+    String sourceId() {
+        return sourceId;
+    }
+
+    /**
+     * Records an invalid inspector selection or setting without exposing its value.
+     */
     public void recordInspectorConfigurationFailure() {
         record(Code.INVALID_INSPECTOR_CONFIGURATION);
     }

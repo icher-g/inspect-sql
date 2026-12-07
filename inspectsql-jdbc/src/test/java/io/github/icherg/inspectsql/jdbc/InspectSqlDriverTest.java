@@ -1,18 +1,15 @@
 package io.github.icherg.inspectsql.jdbc;
 
-import io.github.icherg.inspectsql.core.analysis.CounterCollector;
-import io.github.icherg.inspectsql.core.analysis.InspectionResult;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
-import io.github.icherg.inspectsql.core.analysis.QueryInspector;
-import io.github.icherg.inspectsql.core.analysis.StructureCollector;
+import io.github.icherg.inspectsql.core.analysis.StructuralQueryInspector;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
-import io.sqm.core.LiteralExpr;
-import io.sqm.core.Statement;
 import io.sqm.core.dialect.SqlDialectId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,9 +22,9 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-public class InspectSqlDriverTest {
+class InspectSqlDriverTest {
     @Test
-    void delegatesToH2AndRunsOnlyConfiguredInspectors(@TempDir Path directory) throws Exception {
+    void delegatesToH2WhenAnInspectorIdIsUnknown(@TempDir Path directory) throws Exception {
         var url = "jdbc:inspectsql:h2:mem:inspectsql_ansi";
         var driver = assertInstanceOf(InspectSqlDriver.class, DriverManager.getDriver(url));
         assertFalse(driver.acceptsURL("jdbc:h2:mem:inspectsql_ansi"));
@@ -36,7 +33,7 @@ public class InspectSqlDriverTest {
 
         var diagnostics = directory.resolve("diagnostics.log");
         var priorLog = System.setProperty("inspectsql.diagnostics.file", diagnostics.toString());
-        var priorInspectors = System.setProperty("inspectsql.inspectors", "fixture.missing,fixture.broken,fixture.literal");
+        var priorInspectors = System.setProperty("inspectsql.inspectors", "unknown-inspector");
         try {
             try (var connection = DriverManager.getConnection(url, "sa", "")) {
                 assertEquals(42, queryResult(connection, "SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER)", 40, 2));
@@ -54,12 +51,7 @@ public class InspectSqlDriverTest {
             assertEquals(SqlDialectId.ANSI, pattern.dialect());
             var statistics = snapshot.statistics().get(pattern.id());
             assertEquals(3, statistics.executions());
-            var oneLiteral = new InspectionResult("inline-literals", Map.of("count", 1L));
-            var twoLiterals = new InspectionResult("inline-literals", Map.of("count", 2L));
-            assertEquals(List.of(
-                new QuerySnapshot.CountedInspection(new QueryAnalysis.Inspection("fixture.literal", oneLiteral), 1),
-                new QuerySnapshot.CountedInspection(new QueryAnalysis.Inspection("fixture.literal", twoLiterals), 1)),
-                statistics.inspections());
+            assertTrue(statistics.inspections().isEmpty());
         } finally {
             try {
                 DriverManager.deregisterDriver(driver);
@@ -70,8 +62,7 @@ public class InspectSqlDriverTest {
         }
         var contents = Files.readString(diagnostics);
         assertTrue(contents.contains("WARN INVALID_INSPECTOR_CONFIGURATION"), contents);
-        assertTrue(contents.contains("ERROR INSPECTOR_FAILED"), contents);
-        assertFalse(contents.contains("private exception text"), contents);
+        assertFalse(contents.contains("unknown-inspector"), contents);
     }
 
     @ParameterizedTest
@@ -81,6 +72,69 @@ public class InspectSqlDriverTest {
         var analyzer = JdbcDialects.analyzerFor(subprotocol, List.of());
         var available = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze("SELECT 1"));
         assertEquals(SqlDialectId.of(expectedDialect), available.pattern().dialect());
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"inspectsql.structure,inspectsql.structure"})
+    void jdbcSnapshotUsesConfiguredBuiltInRules(String selection, @TempDir Path directory) throws Exception {
+        var driver = new InspectSqlDriver();
+        var diagnostics = directory.resolve("rules.log");
+        var priorLog = System.setProperty("inspectsql.diagnostics.file", diagnostics.toString());
+        var priorWildcard = System.setProperty("inspectsql.inspectors.inspectsql.structure.wildcardProjection", "false");
+        var priorRowMultiplication = System.setProperty(
+            "inspectsql.inspectors.inspectsql.structure.rowMultiplication", "invalid_private_value");
+        var priorThreshold = System.setProperty("inspectsql.inspectors.inspectsql.structure.inListThreshold", "1");
+        var priorSelection = System.getProperty("inspectsql.inspectors");
+        boolean enabled = !"".equals(selection);
+        try {
+            restoreProperty("inspectsql.inspectors", selection);
+            try (var connection = driver.connect("jdbc:inspectsql:h2:mem:inspectsql_rules", null);
+                 var statement = connection.createStatement()) {
+                statement.executeUpdate("CREATE TABLE orders (id INT)");
+                try (var rows = statement.executeQuery("""
+                    SELECT a.* FROM orders a CROSS JOIN orders b WHERE a.id IN (1, 2)
+                    """)) {
+                    assertFalse(rows.next());
+                }
+            }
+            assertTrue(driver.awaitProcessed("H2", Duration.ofSeconds(5)));
+            var snapshot = driver.snapshot("H2").orElseThrow();
+            assertEquals("h2", snapshot.sourceId().orElseThrow());
+            var findings = snapshot.statistics().values().iterator().next().inspections();
+            if (enabled) {
+                assertEquals(List.of("ROW_MULTIPLICATION", "LARGE_IN_LIST"),
+                    findings.stream().map(finding -> finding.inspection().result().code()).toList());
+                assertEquals(Map.of("entries", 2, "threshold", 1, "negated", false),
+                    findings.getLast().inspection().result().evidence());
+            } else {
+                assertTrue(findings.isEmpty());
+            }
+        } finally {
+            var monitor = driver.currentMonitor("h2");
+            if (monitor != null) {
+                monitor.close();
+            }
+            restoreProperty("inspectsql.inspectors", priorSelection);
+            restoreProperty("inspectsql.inspectors.inspectsql.structure.inListThreshold", priorThreshold);
+            restoreProperty("inspectsql.inspectors.inspectsql.structure.rowMultiplication", priorRowMultiplication);
+            restoreProperty("inspectsql.inspectors.inspectsql.structure.wildcardProjection", priorWildcard);
+            restoreProperty("inspectsql.diagnostics.file", priorLog);
+        }
+        var contents = Files.readString(diagnostics);
+        assertEquals(enabled, contents.contains("WARN INVALID_INSPECTOR_CONFIGURATION"), contents);
+        assertFalse(contents.contains("invalid_private_value"), contents);
+    }
+
+    @Test
+    void sqlServerCrossApplyDoesNotTriggerTheRowMultiplicationRule() {
+        var analyzer = JdbcDialects.analyzerFor("sqlserver", List.of(new StructuralQueryInspector()));
+        var apply = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(
+            "SELECT a.id FROM orders a CROSS APPLY (SELECT b.id FROM customers b) x"));
+        assertTrue(apply.inspections().isEmpty());
+        var join = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(
+            "SELECT a.id FROM orders a CROSS JOIN customers b"));
+        assertEquals(List.of("ROW_MULTIPLICATION"), join.inspections().stream().map(item -> item.result().code()).toList());
     }
 
     private static int queryResult(Connection connection, String sql, int... parameters) throws SQLException {
@@ -103,43 +157,4 @@ public class InspectSqlDriverTest {
         }
     }
 
-    public static final class LiteralInspector implements QueryInspector {
-        private final StructureCollector collector = new StructureCollector(List.of(
-            new CounterCollector("literals", LiteralExpr.class::isInstance)));
-
-        @Override
-        public String id() {
-            return "fixture.literal";
-        }
-
-        @Override
-        public List<InspectionResult> inspect(Statement statement) {
-            long count = collector.collect(statement).get("literals");
-            return count == 0 ? List.of() : List.of(new InspectionResult("inline-literals", Map.of("count", count)));
-        }
-    }
-
-    public static final class UnselectedInspector implements QueryInspector {
-        @Override
-        public String id() {
-            return "fixture.unselected";
-        }
-
-        @Override
-        public List<InspectionResult> inspect(Statement statement) {
-            throw new AssertionError("A disabled inspector must never run");
-        }
-    }
-
-    public static final class BrokenInspector implements QueryInspector {
-        @Override
-        public String id() {
-            return "fixture.broken";
-        }
-
-        @Override
-        public List<InspectionResult> inspect(Statement statement) {
-            throw new IllegalStateException("private exception text");
-        }
-    }
 }
