@@ -4,6 +4,7 @@ import io.github.icherg.inspectsql.core.analysis.*;
 import io.github.icherg.inspectsql.core.configuration.InspectSqlConfiguration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
+import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.parser.postgresql.spi.PostgresSpecs;
 import io.sqm.render.postgresql.spi.PostgresDialect;
@@ -54,7 +55,7 @@ class QueryReportTest {
             assertEquals(3, pattern.statistics().executions());
             assertEquals(pattern.patternId(), readerReport.patterns().getFirst().patternId());
             var findings = pattern.statistics().inspections();
-            assertEquals(List.of(3L, 3L), findings.stream().map(finding -> finding.executions()).toList());
+            assertEquals(List.of(3L, 3L), findings.stream().map(QuerySnapshot.CountedInspection::executions).toList());
             assertEquals("LARGE_IN_LIST", findings.getLast().inspection().result().code());
             var readerFinding = readerReport.patterns().getFirst().statistics().inspections().getFirst();
             assertEquals(findings.getFirst().inspection(), readerFinding.inspection());
@@ -89,7 +90,61 @@ class QueryReportTest {
             assertTrue(html.contains("<dt>Total JDBC time</dt><dd>6.250 ms</dd>"));
             assertTrue(html.contains("<h4>LARGE_IN_LIST</h4>"));
             assertFalse(html.contains("67890"));
+            assertEquals(3, report.coverage().orElseThrow().delivery().processed());
+
+            var multiSource = new HtmlInspectWriter().writeSources(List.of(report, readerReport));
+            assertTrue(multiSource.contains("<option value=\"0\">writer</option>"));
+            assertTrue(multiSource.contains("<option value=\"1\">reader</option>"));
+            assertTrue(multiSource.contains("id=\"source-" + report.runtimeId() + ":writer:" + pattern.patternId() + "\""));
+            assertTrue(multiSource.contains("id=\"source-" + readerReport.runtimeId() + ":reader:" + pattern.patternId() + "\""));
         }
+    }
+
+    @Test
+    void distinguishesRelationRolesAndResolvesCtesInTheirOwnScope() {
+        var analyzer = new QueryAnalyzer(POSTGRES, PARSERS);
+        assertRelations(analyzer, """
+            INSERT INTO public.archive (id)
+            SELECT a.id FROM sales.orders a JOIN SALES.ORDERS b ON a.id = b.id
+            """, relation("public", "archive", RelationUsage.Access.WRITE),
+            relation("sales", "orders", RelationUsage.Access.READ));
+        assertRelations(analyzer, """
+            UPDATE public.orders AS o SET id = src.id
+            FROM public.orders AS src WHERE o.id = src.id
+            """, relation("public", "orders", RelationUsage.Access.READ_AND_WRITE));
+        assertRelations(analyzer, """
+            DELETE FROM public.orders USING sales.archive WHERE orders.id = archive.id
+            """, relation("public", "orders", RelationUsage.Access.WRITE),
+            relation("sales", "archive", RelationUsage.Access.READ));
+        assertRelations(analyzer, """
+            MERGE INTO public.orders o USING sales.archive a ON o.id = a.id WHEN MATCHED THEN DELETE
+            """, relation("public", "orders", RelationUsage.Access.WRITE),
+            relation("sales", "archive", RelationUsage.Access.READ));
+        assertRelations(analyzer, """
+            WITH orders AS (SELECT id FROM orders), archive AS (SELECT id FROM orders)
+            SELECT a.id FROM archive a
+            JOIN (WITH orders AS (SELECT id FROM sales.orders) SELECT id FROM orders) nested ON a.id = nested.id
+            JOIN public.orders real_orders ON a.id = real_orders.id
+            """, relation(null, "orders", RelationUsage.Access.READ),
+            relation("public", "orders", RelationUsage.Access.READ),
+            relation("sales", "orders", RelationUsage.Access.READ));
+        assertRelations(analyzer, """
+            WITH RECURSIVE chain AS (
+                SELECT id FROM ops.nodes
+                UNION ALL
+                SELECT n.id FROM ops.nodes n JOIN chain c ON n.id = c.id
+            )
+            SELECT id FROM chain
+            """, relation("ops", "nodes", RelationUsage.Access.READ));
+    }
+
+    private static RelationUsage relation(String schema, String name, RelationUsage.Access access) {
+        return new RelationUsage(schema, name, access);
+    }
+
+    private static void assertRelations(QueryAnalyzer analyzer, String sql, RelationUsage... expected) {
+        var analysis = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(sql), sql);
+        assertEquals(List.of(expected), RelationUsage.collect(analysis.pattern()), sql);
     }
 
     @Test
@@ -117,7 +172,7 @@ class QueryReportTest {
             assertTrue(report.text().contains("Findings: none retained"));
             assertFalse(report.text().contains("812345"));
             var reportWithMarkupInSource = new QueryReport(report.runtimeId(), Optional.of("<script>source</script>"),
-                report.analysisRevision(), report.patterns());
+                report.analysisRevision(), report.patterns(), Optional.empty());
             var html = reportWithMarkupInSource.html();
             assertTrue(html.contains("&lt;script&gt;source&lt;/script&gt;"));
             assertTrue(html.contains("sales.orders&lt;&amp;&gt;"));

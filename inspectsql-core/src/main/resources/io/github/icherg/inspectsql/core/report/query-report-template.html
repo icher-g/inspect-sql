@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InspectSQL report</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 100%/1.5 system-ui, sans-serif;
+      color: #172c2a;
+      background: #f4f7f5;
+      --muted: #465c57;
+      --border: #cbd9d2;
+      --accent: #165f4b;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { max-width: 76rem; margin: 0 auto; padding: 2.5rem clamp(1rem, 4vw, 3rem); }
+    header { padding-bottom: 1.5rem; border-bottom: 1px solid var(--border); }
+    h1 { margin: 0 0 .5rem; font-size: 2.25rem; letter-spacing: -.04em; }
+    h2 { margin: 1.75rem 0 .8rem; font-size: 1.4rem; }
+    h3 { margin: 0 0 .65rem; font-size: 1.05rem; }
+    h4 { margin: 0 0 .5rem; font-size: .95rem; overflow-wrap: anywhere; }
+    dl { margin: 0; font-size: .9rem; }
+    dl div { display: flex; flex-wrap: wrap; gap: .15rem .65rem; padding: .1rem 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    a { color: var(--accent); text-underline-offset: .15em; }
+    .metadata { display: flex; flex-wrap: wrap; gap: .3rem 1.5rem; }
+    .report-controls { display: grid; grid-template-columns: minmax(12rem, 1fr) repeat(3, auto); gap: .6rem; }
+    label { display: block; font-size: .9rem; font-weight: 600; }
+    input, select {
+      display: block;
+      max-width: 100%;
+      margin-top: .25rem;
+      padding: .55rem .75rem;
+      background: white;
+      color: inherit;
+      border: 1px solid #789489;
+      border-radius: .4rem;
+      font: inherit;
+    }
+    input { width: min(100%, 34rem); }
+    #search-results { min-height: 1.5em; margin: .4rem 0 0; font-size: .87rem; color: var(--muted); }
+    .patterns { display: grid; gap: .6rem; }
+    .pattern { border: 1px solid var(--border); border-radius: .6rem; background: white; scroll-margin-top: 1rem; }
+    .pattern:target { border-color: var(--accent); }
+    summary {
+      display: grid;
+      grid-template-columns: .75rem minmax(0, 1fr) auto;
+      align-items: center;
+      gap: .8rem;
+      padding: .85rem 1rem;
+      border-radius: .6rem;
+      cursor: pointer;
+      list-style: none;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::before {
+      content: "";
+      width: .42rem;
+      height: .42rem;
+      border: solid var(--accent);
+      border-width: 0 2px 2px 0;
+      transform: rotate(-45deg);
+    }
+    [open] > summary::before { transform: rotate(45deg); }
+    summary:hover { background: #eff6f1; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    code { font-family: ui-monospace, Consolas, monospace; }
+    .preview, .pattern-id { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .preview { font-size: .92rem; font-weight: 650; }
+    .pattern-id { margin-top: .2rem; font-size: .75rem; color: var(--muted); }
+    .pattern[open] .pattern-id { white-space: normal; overflow-wrap: anywhere; }
+    .summary-metrics { display: grid; grid-template-columns: 3em 3em 7.5em 7.5em 5.5em; gap: .45rem; font-size: .85rem; }
+    .metric { display: grid; gap: .15rem; }
+    .metric span { color: var(--muted); font-size: .79rem; }
+    .metric strong { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .pattern-body { padding: 1rem; border-top: 1px solid var(--border); }
+    .detail-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1rem; }
+    .detail-heading a { font-size: .9rem; }
+    pre {
+      margin: 0 0 1rem;
+      padding: .8rem;
+      background: #eef4f0;
+      border-radius: .4rem;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font: .88rem/1.5 ui-monospace, Consolas, monospace;
+      tab-size: 4;
+    }
+    .details-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1rem; }
+    .details-grid h4 { margin-top: .6rem; }
+    .references { margin: 0; padding-left: 1.3rem; font-size: .9rem; overflow-wrap: anywhere; }
+    .findings { display: grid; gap: .6rem; list-style: none; padding: 0; margin: 0; }
+    .findings li { padding: .7rem; border: 1px solid var(--border); border-radius: .4rem; }
+    .findings p { margin: .4rem 0 0; overflow-wrap: anywhere; }
+    .scope, .pattern-source { font-size: .87rem; color: var(--muted); }
+    .report-scope { margin: .35rem 0 .85rem; }
+    .report-scope a { margin-left: .5rem; }
+    .scope > summary {
+      display: list-item;
+      padding: .25rem;
+      list-style: revert;
+      font-weight: 600;
+    }
+    .scope > summary::before { display: none; }
+    #relations { margin-top: 2rem; }
+    #relation-results { display: grid; gap: .6rem; margin-top: .8rem; }
+    .relation { padding: .75rem 1rem; background: white; border: 1px solid var(--border); border-radius: .6rem; }
+    .relation summary {
+      grid-template-columns: .75rem minmax(0, 1fr);
+      padding: .3rem 0;
+      overflow-wrap: anywhere;
+    }
+    .relation-links { margin: .25rem 0 0; padding-left: 1.5rem; overflow-wrap: anywhere; }
+    .relation h3, .relation p { margin: 0; }
+    .relation p { font-size: .9rem; }
+    @media (max-width: 44rem) {
+      summary { grid-template-columns: .75rem minmax(0, 1fr); }
+      .summary-metrics { grid-column: 2; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+      .report-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .report-controls label:first-child { grid-column: 1 / -1; }
+    }
+    @media (max-width: 32rem) {
+      .details-grid { grid-template-columns: 1fr; }
+      .summary-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <!-- report content -->
+  </main>
+  <script>
+    const search = document.querySelector('#pattern-search');
+    if (search) {
+      const results = document.querySelector('#search-results');
+      const source = document.querySelector('#source-filter');
+      const sort = document.querySelector('#pattern-sort');
+      const limit = document.querySelector('#pattern-limit');
+      const list = document.querySelector('.patterns');
+      const relations = document.querySelector('#relations');
+      const relationSearch = document.querySelector('#relation-search');
+      const relationResults = document.querySelector('#relation-results');
+      const metadata = document.querySelectorAll('[data-snapshot-source]');
+      const showSource = source.options.length > 2;
+      // Normalize SQL line breaks and indentation the same way as the search input.
+      const normalize = (value) => value.trim().replace(/\s+/g, ' ').toLowerCase();
+      const patterns = Array.from(list.children, (element) => ({
+        element,
+        id: element.querySelector('.pattern-id').textContent,
+        sql: normalize(element.querySelector('.parameterized-sql')?.textContent ?? ''),
+        source: element.dataset.source,
+        calls: BigInt(element.dataset.calls),
+        failures: BigInt(element.dataset.failures),
+        nanos: BigInt(element.dataset.nanos),
+        severity: BigInt(element.dataset.severity),
+        relations: Array.from(element.querySelectorAll('.pattern-relation'), (relation) => ({
+          name: relation.textContent,
+          access: relation.dataset.access
+        }))
+      }));
+
+      function comparePatterns(left, right) {
+        const field = sort.value;
+        // Compare duration per call before rounding, using the retained integer totals.
+        const a = field === 'average' ? left.nanos * (right.calls || 1n) : left[field];
+        const b = field === 'average' ? right.nanos * (left.calls || 1n) : right[field];
+        if (a !== b) return a > b ? -1 : 1;
+        return left.id.localeCompare(right.id) || Number(left.source) - Number(right.source);
+      }
+
+      function updateReport() {
+        const query = normalize(search.value);
+        const selectedSource = source.value;
+        const matches = patterns.filter((pattern) =>
+          (!selectedSource || pattern.source === selectedSource) &&
+          (normalize(pattern.id).includes(query) || pattern.sql.includes(query) ||
+            pattern.relations.some(({ name }) => normalize(name).includes(query))));
+        matches.sort(comparePatterns);
+        const shown = new Set(matches.slice(0, limit.value === 'all' ? matches.length : Number(limit.value)));
+        for (const pattern of patterns) {
+          pattern.element.hidden = !shown.has(pattern);
+        }
+        const ordered = document.createDocumentFragment();
+        for (const pattern of shown) {
+          ordered.append(pattern.element);
+        }
+        list.prepend(ordered);
+        for (const item of metadata) {
+          item.hidden = Boolean(selectedSource && item.dataset.snapshotSource !== selectedSource);
+        }
+        results.textContent = matches.length === 0 ? 'No matching patterns.'
+          : 'Showing ' + shown.size + ' of ' + matches.length + ' matching patterns.';
+        updateRelations(matches, shown);
+      }
+
+      function updateRelations(matches, shown) {
+        const query = normalize(relationSearch.value);
+        const inventory = new Map();
+        for (const pattern of matches) {
+          for (const { name, access } of pattern.relations) {
+            if (!normalize(name).includes(query)) continue;
+            const key = pattern.source + ':' + name;
+            if (!inventory.has(key)) {
+              inventory.set(key, { name, source: pattern.source, calls: 0n, nanos: 0n, omitted: 0, links: [] });
+            }
+            const relation = inventory.get(key);
+            relation.calls += pattern.calls;
+            relation.nanos += pattern.nanos;
+            if (shown.has(pattern)) relation.links.push({ pattern, access });
+            else relation.omitted++;
+          }
+        }
+        const ordered = Array.from(inventory.values()).sort((left, right) =>
+          left.name.localeCompare(right.name) || Number(left.source) - Number(right.source));
+        const expanded = new Set(Array.from(relationResults.querySelectorAll('details[open]'),
+          (detail) => detail.dataset.relation));
+        const cards = document.createDocumentFragment();
+        for (const relation of ordered) {
+          cards.append(relationCard(relation, expanded));
+        }
+        relationResults.replaceChildren(cards);
+        if (ordered.length === 0) relationResults.textContent = 'No matching named relations.';
+      }
+
+      function relationCard(relation, expanded) {
+        const card = document.createElement('article');
+        card.className = 'relation';
+        const name = document.createElement('h3');
+        name.textContent = relation.name + (showSource ? ' · ' + source.options[Number(relation.source) + 1].text : '');
+        const timing = document.createElement('p');
+        const micros = (relation.nanos + 500n) / 1000n;
+        const milliseconds = micros / 1000n + '.' + String(micros % 1000n).padStart(3, '0');
+        timing.textContent = relation.calls + ' associated JDBC calls · ' + milliseconds + ' ms associated JDBC time';
+        const detail = document.createElement('details');
+        detail.dataset.relation = relation.source + ':' + relation.name;
+        detail.open = expanded.has(detail.dataset.relation);
+        const summary = document.createElement('summary');
+        summary.textContent = relation.links.length + ' pattern links · ' + relation.omitted + ' omitted by the display limit';
+        const links = document.createElement('ul');
+        links.className = 'relation-links';
+        for (const { pattern, access } of relation.links) {
+          const item = document.createElement('li');
+          const link = document.createElement('a');
+          link.href = pattern.element.querySelector('.permalink').hash;
+          link.textContent = pattern.id;
+          item.append(access + ' · ', link);
+          links.append(item);
+        }
+        detail.append(summary, links);
+        card.append(name, timing, detail);
+        return card;
+      }
+
+      function openLinkedPattern() {
+        let id;
+        try {
+          id = decodeURIComponent(location.hash.slice(1));
+        } catch {
+          return;
+        }
+        const pattern = document.getElementById(id);
+        if (!pattern?.matches('.pattern')) return;
+        if (pattern.hidden) {
+          search.value = '';
+          source.value = pattern.dataset.source;
+          limit.value = 'all';
+          updateReport();
+        }
+        pattern.open = true;
+        pattern.scrollIntoView({ block: 'start' });
+      }
+
+      search.closest('.report-controls').hidden = false;
+      relations.hidden = false;
+      document.querySelector('.report-scope a').hidden = false;
+      search.addEventListener('input', updateReport);
+      relationSearch.addEventListener('input', updateReport);
+      [source, sort, limit].forEach((control) => control.addEventListener('change', updateReport));
+      window.addEventListener('hashchange', openLinkedPattern);
+      updateReport();
+      openLinkedPattern();
+    }
+  </script>
+</body>
+</html>

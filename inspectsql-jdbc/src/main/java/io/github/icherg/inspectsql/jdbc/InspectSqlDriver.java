@@ -92,7 +92,9 @@ public final class InspectSqlDriver implements Driver {
         return monitors.get(sourceId.toLowerCase(Locale.ROOT));
     }
 
-    /** Waits for the active source to process observations accepted before this call. */
+    /**
+     * Waits for the active source to process observations accepted before this call.
+     */
     public boolean awaitProcessed(String sourceId, Duration timeout) {
         var monitor = currentMonitor(sourceId);
         return monitor != null && monitor.awaitProcessed(timeout);
@@ -103,6 +105,17 @@ public final class InspectSqlDriver implements Driver {
      */
     public Optional<QuerySnapshot> snapshot(String sourceId) {
         return Optional.ofNullable(currentMonitor(sourceId)).map(QueryMonitor::snapshot);
+    }
+
+    /**
+     * Returns one snapshot per active JDBC source in source ID order.
+     */
+    public List<QuerySnapshot> snapshots() {
+        List<QueryMonitor> active;
+        synchronized (this) {
+            active = new TreeMap<>(monitors).values().stream().toList();
+        }
+        return active.stream().map(QueryMonitor::snapshot).toList();
     }
 
     private synchronized QueryMonitor monitor(String sourceId) {

@@ -2,6 +2,7 @@ package io.github.icherg.inspectsql.simulator;
 
 import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
 import io.github.icherg.inspectsql.core.analysis.Renderers;
+import io.github.icherg.inspectsql.core.report.HtmlInspectWriter;
 import io.github.icherg.inspectsql.core.report.QueryReport;
 import io.github.icherg.inspectsql.jdbc.InspectSqlDriver;
 import io.sqm.core.dialect.SqlDialectId;
@@ -41,6 +42,7 @@ public final class WorkloadSimulator {
         try (var connection = DriverManager.getConnection(url, user, password)) {
             readValues(connection);
             readJoinedValues(connection);
+            readSchemaTables(connection);
             explainQuery(connection);
         }
         writeReport(url, format);
@@ -97,6 +99,23 @@ public final class WorkloadSimulator {
         }
     }
 
+    private static void readSchemaTables(Connection connection) throws SQLException {
+        var sql = """
+            WITH available_tables AS (
+                SELECT table_name FROM information_schema.tables WHERE LOWER(table_schema) = ?
+            )
+            SELECT COUNT(*) FROM available_tables
+            """;
+        try (var query = connection.prepareStatement(sql)) {
+            query.setString(1, "information_schema");
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    System.out.println("Application counted " + rows.getLong(1) + " information schema tables");
+                }
+            }
+        }
+    }
+
     private static void writeReport(String url, ReportFormat format) throws SQLException, IOException {
         if (DriverManager.getDriver(url) instanceof InspectSqlDriver driver) {
             // InspectSQL URLs put the native subprotocol in the third component.
@@ -104,17 +123,16 @@ public final class WorkloadSimulator {
             if (!driver.awaitProcessed(sourceId, Duration.ofSeconds(5))) {
                 System.err.println("InspectSQL could not finish processing the workload before the report.");
             }
-            var snapshot = driver.snapshot(sourceId);
-            if (snapshot.isPresent()) {
-                var report = QueryReport.from(snapshot.get(), RENDERER);
-                switch (format) {
-                    case TEXT -> {
-                        System.out.println();
-                        System.out.print(report.text());
-                    }
-                    case HTML -> {
+            switch (format) {
+                case TEXT -> driver.snapshot(sourceId).ifPresent(snapshot -> {
+                    System.out.println();
+                    System.out.print(QueryReport.from(snapshot, RENDERER).text());
+                });
+                case HTML -> {
+                    var reports = driver.snapshots().stream().map(snapshot -> QueryReport.from(snapshot, RENDERER)).toList();
+                    if (!reports.isEmpty()) {
                         var destination = Path.of(System.getProperty("simulator.report.file", "inspectsql.html"));
-                        Files.writeString(destination, report.html());
+                        Files.writeString(destination, new HtmlInspectWriter().writeSources(reports));
                         System.out.println("InspectSQL report written to " + destination.toAbsolutePath());
                     }
                 }

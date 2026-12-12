@@ -2,9 +2,11 @@ package io.github.icherg.inspectsql.core.report;
 
 import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
 import io.github.icherg.inspectsql.core.analysis.QueryStructure;
+import io.github.icherg.inspectsql.core.analysis.RelationUsage;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot.ExecutionStatistics;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -13,7 +15,13 @@ import java.util.UUID;
 /**
  * A source's retained patterns with their display SQL, structure and observed findings.
  */
-public record QueryReport(UUID runtimeId, Optional<String> sourceId, Optional<String> analysisRevision, List<PatternDetail> patterns) {
+public record QueryReport(
+    UUID runtimeId,
+    Optional<String> sourceId,
+    Optional<String> analysisRevision,
+    List<PatternDetail> patterns,
+    Optional<Coverage> coverage
+) {
     public QueryReport {
         patterns = List.copyOf(patterns);
     }
@@ -28,10 +36,14 @@ public record QueryReport(UUID runtimeId, Optional<String> sourceId, Optional<St
                     pattern.dialect().value(),
                     renderer.render(pattern),
                     QueryStructure.summarize(pattern),
-                    entry.getValue());
+                    entry.getValue(),
+                    RelationUsage.collect(pattern));
             })
             .toList();
-        return new QueryReport(snapshot.runtimeId(), snapshot.sourceId(), snapshot.analysisRevision(), patterns);
+        var unavailable = snapshot.unavailable().values().stream().mapToLong(ExecutionStatistics::executions).sum();
+        var overflow = snapshot.overflow().map(ExecutionStatistics::executions).orElse(0L);
+        var coverage = new Coverage(snapshot.capturedAt(), snapshot.delivery(), unavailable, overflow);
+        return new QueryReport(snapshot.runtimeId(), snapshot.sourceId(), snapshot.analysisRevision(), patterns, Optional.of(coverage));
     }
 
     /**
@@ -48,12 +60,19 @@ public record QueryReport(UUID runtimeId, Optional<String> sourceId, Optional<St
         return new HtmlInspectWriter().write(this);
     }
 
+    public record Coverage(Instant capturedAt, QuerySnapshot.Delivery delivery, long unavailable, long overflow) {
+    }
+
     public record PatternDetail(
         String patternId,
         String dialect,
         Optional<String> sql,
         QueryStructure structure,
-        ExecutionStatistics statistics
+        ExecutionStatistics statistics,
+        List<RelationUsage> relations
     ) {
+        public PatternDetail {
+            relations = List.copyOf(relations);
+        }
     }
 }
