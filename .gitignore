@@ -1,6 +1,7 @@
 **/target/
 inspectsql-diagnostics.log
 inspectsql-*-diagnostics.log
+/inspectsql.html
 .idea/
 *.iml
 .classpath

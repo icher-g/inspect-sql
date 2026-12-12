@@ -101,7 +101,15 @@ driver.snapshot("postgresql")
 
 `QueryReport` is in `io.github.icherg.inspectsql.core.report`. Each pattern
 includes normalized SQL and a summary of its SQM structure, even when no
-findings were observed. The text view shows total, successful, and failed
+findings were observed. Write `report.html()` to a UTF-8 file for an offline
+report with search by pattern ID, SQL, or relation, sortable workload metrics,
+and expandable details. The relation inventory shows read and write usage.
+To combine observed sources in one report, build one `QueryReport` per
+snapshot returned by `InspectSqlDriver.snapshots()` and pass them to
+`HtmlInspectWriter.writeSources(...)`. The
+[simulator](inspectsql-simulator/README.md) can generate an example.
+
+The text view shows total, successful, and failed
 executions alongside total, average, minimum, and maximum JDBC call time in
 milliseconds. Each finding includes severity, a structural location
 where available, safe evidence, and a suggested investigation. Built-in

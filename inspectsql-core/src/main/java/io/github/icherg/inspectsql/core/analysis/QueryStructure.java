@@ -43,15 +43,18 @@ public record QueryStructure(
         statement.accept(collector);
         var references = collector.getTableRefs().stream().filter(Table.class::isInstance).map(Table.class::cast).toList();
         var retained = references.stream().limit(MAX_NAMED_REFERENCES).map(TableReference::from).toList();
-        var target = switch (statement) {
+        return new QueryStructure(kind(statement), COUNTS.collect(statement), retained,
+            references.size() - retained.size(), Optional.ofNullable(writeTarget(statement)).map(TableReference::from));
+    }
+
+    static Table writeTarget(Statement statement) {
+        return switch (statement) {
             case InsertStatement insert -> insert.table();
             case UpdateStatement update -> update.table();
             case DeleteStatement delete -> delete.table();
             case MergeStatement merge -> merge.target();
             default -> null;
         };
-        return new QueryStructure(kind(statement), COUNTS.collect(statement), retained,
-            references.size() - retained.size(), Optional.ofNullable(target).map(TableReference::from));
     }
 
     private static boolean hasWhere(Node node) {
