@@ -17,9 +17,8 @@ paths are implemented.
 See the [simulator](../inspectsql-simulator/README.md) for JDBC URL configuration
 and the [integration suite](../inspectsql-it/README.md) for the PostgreSQL test.
 See [JDBC observation](../README.md#jdbc-observation) for execution coverage,
-update-count semantics, and delegation boundaries. The current simulator
-explicitly formats a snapshot. Automatic driver-owned reporting is planned
-in milestone 4.
+update-count semantics, and delegation boundaries. The simulator continuously
+replays a SQL workload and uses the driver's automatic reporting.
 
 ## Scope and decisions
 
@@ -584,21 +583,18 @@ statistics, and recent events. The JSON
 export contains the equivalent data and validates that every ID resolves within
 the snapshot. Distinctive secret markers stay out of default output.
 
-### 5. Ship a reproducible PostgreSQL demonstration
+### 5. Showcase reports with a continuous simulator
 
-- Pin driver and database versions; provide explicit container startup instructions.
-- Add schema/seed SQL and a Java main with local/environment configuration.
-- Execute repeated parameterized SELECTs, literal variants, wildcard projection,
-  CROSS JOIN, a large IN list, updates/batches, and one intentional SQL error.
-- Run the same application with launch settings that select automatic final
-  output as `inspectsql.html` or `inspectsql.json`. Document the output paths.
-  The application closes its JDBC resources and the driver publishes the report.
-- Extend the Testcontainers integration suite under `mvn -Ppostgresql-it verify`.
-  The default `mvn verify` must remain independent of Docker.
+- Bundle an editable SQL workload that showcases query grouping, structural
+  findings, relation usage, and a deliberate execution failure.
+- Shuffle the workload for each pass and enqueue each query once with a random
+  delay. Execute queries from the bounded queue and repeat until the user types
+  `stop` in the terminal.
+- Publish periodic reports while the simulator runs and a final report after
+  it stops. Document how to run the simulator and inspect its output.
 
-Done when a new contributor can run documented commands from a clean checkout
-and open the HTML report to explore the query catalog, find the intentional
-failure, and verify that repeated SQL appears once as a catalog entry.
+Done when a contributor can run the bundled workload, open its report while
+queries are still running, and stop the simulator from the terminal.
 
 ### 6. Validate overload and prepare 0.1.0
 
@@ -630,7 +626,7 @@ Done when the release gates below pass and a release artifact can be reproduced.
   a periodic file report or disable output. A native JDBC URL has no report.
 - Sanitization tests cover SQL literals, comments/hints, and database/parser errors.
 - Benchmarks and measurement limitations accompany the release.
-- The documented real-database example runs end to end.
+- The documented simulator publishes live and final reports and stops on command.
 - Each analyzed pattern exposes normalized SQL and a structural summary alongside
   its statistics, even when every rule passes. Display failures are explicit.
 - Pattern IDs remain stable across report formats and rule settings. Per-source

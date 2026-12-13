@@ -4,117 +4,145 @@ import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.configuration.Configuration.Destination;
 import io.github.icherg.inspectsql.core.configuration.Configuration.Format;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Runs a small read-only workload through the application's configured JDBC URL.
+ * Replays a shuffled SQL workload over the configured JDBC connection until stopped.
  */
 public final class WorkloadSimulator {
+    private static final String BUNDLED_WORKLOAD = "/workload.sql";
+    private static final int QUEUE_CAPACITY = 32;
+
     private WorkloadSimulator() {
     }
 
-    public static void main(String[] args) throws SQLException {
+    public static void main(String[] args) throws IOException, SQLException, InterruptedException {
+        var queries = loadWorkload();
+        int minDelayMillis = Integer.parseInt(System.getProperty("simulator.delay.min-ms", "100"));
+        int maxDelayMillis = Integer.parseInt(System.getProperty("simulator.delay.max-ms", "500"));
+        if (minDelayMillis < 1 || maxDelayMillis < minDelayMillis) {
+            throw new IllegalArgumentException("Set simulator.delay.min-ms to at least 1 and simulator.delay.max-ms to at least the minimum");
+        }
         configureReport();
         System.getProperties().putIfAbsent(Configuration.EVENTS_PREFIX + "log.enabled", "true");
         var url = System.getProperty("simulator.jdbc.url", "jdbc:inspectsql:h2:mem:inspectsql_simulator");
         var user = System.getProperty("simulator.jdbc.user", "sa");
         var password = System.getenv().getOrDefault("SIMULATOR_JDBC_PASSWORD", "");
 
+        var queue = new ArrayBlockingQueue<String>(QUEUE_CAPACITY);
+        var stopping = new AtomicBoolean();
         try (var connection = DriverManager.getConnection(url, user, password)) {
-            for (int i = 0; i < 10; i++) {
-                readValues(connection);
-                readJoinedValues(connection);
-                readSchemaTables(connection);
+            System.out.println("Loaded " + queries.size() + " queries. Type stop and press Enter to exit.");
+            var producer = Thread.ofVirtual().name("simulator-enqueue").start(() -> enqueueQueries(queries, queue, minDelayMillis, maxDelayMillis));
+            Thread.ofVirtual().name("simulator-commands").start(() -> readCommands(stopping, producer));
+            try {
+                while (!stopping.get()) {
+                    var sql = queue.poll(250, TimeUnit.MILLISECONDS);
+                    if (sql != null && !stopping.get()) {
+                        execute(connection, sql);
+                    }
+                }
+            } finally {
+                producer.interrupt();
+                producer.join();
             }
-            explainQuery(connection);
+        }
+    }
+
+    private static List<String> loadWorkload() throws IOException {
+        var file = System.getProperty("simulator.workload.file");
+        var source = file == null ? BUNDLED_WORKLOAD : file;
+        var stream = file == null ? WorkloadSimulator.class.getResourceAsStream(BUNDLED_WORKLOAD) : Files.newInputStream(Path.of(file));
+        if (stream == null) {
+            throw new IOException("Missing bundled workload " + source);
+        }
+        var queries = new ArrayList<String>();
+        try (var reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                var sql = line.strip();
+                if (!sql.isEmpty() && !sql.startsWith("--")) {
+                    queries.add(sql);
+                }
+            }
+        }
+        if (queries.isEmpty()) {
+            throw new IOException("Workload contains no SQL statements: " + source);
+        }
+        return queries;
+    }
+
+    private static void enqueueQueries(List<String> queries, BlockingQueue<String> queue, int minDelayMillis, int maxDelayMillis) {
+        var round = new ArrayList<>(queries);
+        var random = ThreadLocalRandom.current();
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                Collections.shuffle(round, random);
+                for (var sql : round) {
+                    Thread.sleep(random.nextLong(minDelayMillis, (long) maxDelayMillis + 1));
+                    queue.put(sql);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void readCommands(AtomicBoolean stopping, Thread producer) {
+        var input = new BufferedReader(new InputStreamReader(System.in));
+        try {
+            String command;
+            while ((command = input.readLine()) != null) {
+                if ("stop".equalsIgnoreCase(command.strip())) {
+                    stopping.set(true);
+                    producer.interrupt();
+                    return;
+                }
+                if (!command.isBlank()) {
+                    System.out.println("Type stop and press Enter to exit.");
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Could not read simulator commands: " + e.getMessage());
+        }
+    }
+
+    private static void execute(Connection connection, String sql) {
+        try (var statement = connection.createStatement()) {
+            statement.execute(sql);
+        } catch (SQLException e) {
+            System.err.println("Application caught a JDBC error (SQLState " + e.getSQLState() + ")");
         }
     }
 
     private static void configureReport() {
-        if (Configuration.fromSystemProperties().hasReportOverrides()) {
-            return;
-        }
-        // Preserve the simulator's default example and its existing launch options.
-        var format = System.getProperty("simulator.report.format", Format.HTML.name()).toLowerCase(Locale.ROOT);
-        System.setProperty(Configuration.REPORT_FORMAT_PROPERTY, format);
-        if (Format.HTML.name().equalsIgnoreCase(format) || Format.JSON.name().equalsIgnoreCase(format)) {
-            System.setProperty(Configuration.REPORT_DESTINATION_PROPERTY, Destination.FILE.name());
-            System.setProperty(Configuration.REPORT_FILE_PROPERTY, System.getProperty("simulator.report.file", "inspectsql." + format));
-        }
-    }
-
-    private static void readJoinedValues(Connection connection) throws SQLException {
-        var ids = IntStream.rangeClosed(1, 101).mapToObj(Integer::toString).collect(Collectors.joining(", "));
-        var sql = """
-            SELECT a.*
-            FROM (VALUES (1), (2)) AS a(id)%s(VALUES (10), (20)) AS b(id)
-            WHERE a.id IN (%s)
-            """;
-        try (var statement = connection.createStatement()) {
-            for (var join : List.of(" CROSS JOIN ", ", ")) {
-                try (var rows = statement.executeQuery(sql.formatted(join, ids))) {
-                    int count = 0;
-                    while (rows.next()) {
-                        count++;
-                    }
-                    System.out.println("Application received " + count + " joined rows");
-                }
+        var properties = System.getProperties();
+        if (!properties.containsKey(Configuration.REPORT_FORMAT_PROPERTY) && !properties.containsKey(Configuration.REPORT_DESTINATION_PROPERTY)
+            && !properties.containsKey(Configuration.REPORT_FILE_PROPERTY)) {
+            var format = System.getProperty("simulator.report.format", Format.HTML.name()).toLowerCase(Locale.ROOT);
+            properties.setProperty(Configuration.REPORT_FORMAT_PROPERTY, format);
+            if (Format.HTML.name().equalsIgnoreCase(format) || Format.JSON.name().equalsIgnoreCase(format)) {
+                properties.setProperty(Configuration.REPORT_DESTINATION_PROPERTY, Destination.FILE.name());
+                properties.setProperty(Configuration.REPORT_FILE_PROPERTY, System.getProperty("simulator.report.file", "inspectsql." + format));
             }
         }
+        properties.putIfAbsent(Configuration.REPORT_PREFIX + "interval", "PT5S");
     }
-
-    private static void readValues(Connection connection) throws SQLException {
-        try (var query = connection.prepareStatement("SELECT CAST(? AS INTEGER) AS result")) {
-            for (int value : new int[]{7, 9, 11}) {
-                query.setInt(1, value);
-                try (var rows = query.executeQuery()) {
-                    if (rows.next()) {
-                        System.out.println("Application received " + rows.getInt(1));
-                    }
-                }
-            }
-            query.setString(1, "not an integer");
-            try (var ignored = query.executeQuery()) {
-                throw new IllegalStateException("Expected the database to reject the integer conversion");
-            } catch (SQLException e) {
-                if (e.getSQLState() == null || !e.getSQLState().startsWith("22")) {
-                    throw e;
-                }
-                System.out.println("Application caught the expected JDBC error " + e.getSQLState());
-            }
-        }
-    }
-
-    private static void explainQuery(Connection connection) throws SQLException {
-        // Both engines execute EXPLAIN. SQM 0.5.1 reports its analysis as unavailable.
-        try (var query = connection.prepareStatement("EXPLAIN SELECT 42"); var rows = query.executeQuery()) {
-            if (rows.next()) {
-                System.out.println("Application received an execution plan");
-            }
-        }
-    }
-
-    private static void readSchemaTables(Connection connection) throws SQLException {
-        var sql = """
-            WITH available_tables AS (
-                SELECT table_name FROM information_schema.tables WHERE LOWER(table_schema) = ?
-            )
-            SELECT COUNT(*) FROM available_tables
-            """;
-        try (var query = connection.prepareStatement(sql)) {
-            query.setString(1, "information_schema");
-            try (var rows = query.executeQuery()) {
-                if (rows.next()) {
-                    System.out.println("Application counted " + rows.getLong(1) + " information schema tables");
-                }
-            }
-        }
-    }
-
 }
