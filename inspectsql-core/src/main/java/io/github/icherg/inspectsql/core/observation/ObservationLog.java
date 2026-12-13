@@ -6,11 +6,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.regex.Pattern;
 
@@ -24,13 +25,14 @@ public final class ObservationLog {
     private static final Path DEFAULT_LOG_FILE = Path.of("inspectsql-diagnostics.log");
     private static final Pattern FILE_SOURCE = Pattern.compile("[a-z0-9_-]{1,64}");
     private static final Code[] CODES = Code.values();
+    private static final int MAX_PENDING_DETAILS = 64;
     private static final long FLUSH_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
 
     private final UUID runtimeId;
     private final String sourceId;
     private final Path path;
     private final AtomicLongArray pending = new AtomicLongArray(CODES.length);
-    private final AtomicReference<String> reportConfigurationError = new AtomicReference<>();
+    private final Map<Detail, Long> pendingDetails = new LinkedHashMap<>();
     private final AtomicLong writeFailures = new AtomicLong();
     private final Thread writer;
     private volatile boolean closed;
@@ -57,9 +59,17 @@ public final class ObservationLog {
      * Appends a startup failure directly when no monitoring runtime is available.
      */
     public static void recordStartupFailure(String sourceId, Path path) {
+        recordStartupFailure(sourceId, path, new Detail(Code.INSTRUMENTATION_FAILED, null, null));
+    }
+
+    public static void recordStartupFailure(String sourceId, Path path, Failure operation, Throwable error) {
+        recordStartupFailure(sourceId, path, operation.detail(error));
+    }
+
+    private static void recordStartupFailure(String sourceId, Path path, Detail detail) {
         try {
             var source = logSource(sourceId);
-            var line = appendDiagnostic(new StringBuilder(), UUID.randomUUID(), source, Code.INSTRUMENTATION_FAILED, 1).append('\n');
+            var line = appendDetail(new StringBuilder(), UUID.randomUUID(), source, detail, 1);
             append(logPath(source, path), line);
         } catch (IOException | RuntimeException ignored) {
             // A diagnostic write must not prevent the JDBC driver from loading.
@@ -91,6 +101,17 @@ public final class ObservationLog {
         return batch.append(" count=").append(count);
     }
 
+    private static StringBuilder appendDetail(StringBuilder batch, UUID runtimeId, String sourceId, Detail detail, long count) {
+        appendDiagnostic(batch, runtimeId, sourceId, detail.code(), count);
+        if (detail.message() != null) {
+            batch.append(" message=\"").append(detail.message()).append('"');
+        }
+        if (detail.exceptionType() != null) {
+            batch.append(" exception=").append(detail.exceptionType());
+        }
+        return batch.append('\n');
+    }
+
     private static synchronized void append(Path path, CharSequence text) throws IOException {
         Files.writeString(path, text, CREATE, APPEND);
     }
@@ -103,27 +124,16 @@ public final class ObservationLog {
         return sourceId;
     }
 
-    /**
-     * Records an invalid inspector selection or setting without exposing its value.
-     */
-    public void recordInspectorConfigurationFailure() {
-        record(Code.INVALID_INSPECTOR_CONFIGURATION);
+    public void recordInspectorConfigurationFailure(String message) {
+        recordDetail(new Detail(Code.INVALID_INSPECTOR_CONFIGURATION, message, null));
     }
 
-    public void recordEventConfigurationFailure() {
-        record(Code.INVALID_EVENT_CONFIGURATION);
+    public void recordEventConfigurationFailure(String message) {
+        recordDetail(new Detail(Code.INVALID_EVENT_CONFIGURATION, message, null));
     }
 
-    public void recordConfigurationReadFailure() {
-        record(Code.CONFIGURATION_READ_FAILED);
-    }
-
-    public void recordInvalidDiagnosticsFile() {
-        record(Code.INVALID_DIAGNOSTICS_FILE);
-    }
-
-    public void recordReportConfigurationFailure() {
-        record(Code.INVALID_REPORT_CONFIGURATION);
+    public void recordEventLogConfigurationFailure(String message) {
+        recordEventConfigurationFailure(message);
     }
 
     /**
@@ -131,17 +141,28 @@ public final class ObservationLog {
      * The message contains the setting name and requirement without the supplied value.
      */
     public void recordReportConfigurationFailure(String message) {
-        if (!closed) {
-            reportConfigurationError.set(message);
-        }
-    }
-
-    public void recordReportFailure() {
-        record(Code.REPORT_FAILED);
+        recordDetail(new Detail(Code.INVALID_REPORT_CONFIGURATION, message, null));
     }
 
     public void recordReportTimeout() {
         record(Code.REPORT_SHUTDOWN_TIMEOUT);
+    }
+
+    public void recordFailure(Failure operation, Throwable error) {
+        recordDetail(operation.detail(error));
+    }
+
+    private void recordDetail(Detail detail) {
+        synchronized (pendingDetails) {
+            if (closed) {
+                return;
+            }
+            if (pendingDetails.size() < MAX_PENDING_DETAILS || pendingDetails.containsKey(detail)) {
+                pendingDetails.merge(detail, 1L, Long::sum);
+            } else {
+                record(detail.code());
+            }
+        }
     }
 
     void record(Code code) {
@@ -159,7 +180,9 @@ public final class ObservationLog {
     }
 
     public void close(Duration timeout) {
-        closed = true;
+        synchronized (pendingDetails) {
+            closed = true;
+        }
         if (writer == null) {
             return;
         }
@@ -180,28 +203,68 @@ public final class ObservationLog {
     }
 
     private void flush() {
-        StringBuilder batch = null;
-        var configurationError = reportConfigurationError.getAndSet(null);
-        if (configurationError != null) {
-            batch = appendDiagnostic(new StringBuilder(), runtimeId, sourceId, Code.INVALID_REPORT_CONFIGURATION, 1)
-                .append(" message=\"").append(configurationError).append('"').append('\n');
+        var batch = new StringBuilder();
+        synchronized (pendingDetails) {
+            pendingDetails.forEach((detail, count) -> appendDetail(batch, runtimeId, sourceId, detail, count));
+            pendingDetails.clear();
         }
         for (var code : CODES) {
             long count = pending.getAndSet(code.ordinal(), 0);
             if (count == 0) {
                 continue;
             }
-            if (batch == null) {
-                batch = new StringBuilder();
-            }
             appendDiagnostic(batch, runtimeId, sourceId, code, count).append('\n');
         }
-        if (batch != null) {
+        if (!batch.isEmpty()) {
             try {
                 append(path, batch);
             } catch (IOException | RuntimeException e) {
                 writeFailures.incrementAndGet();
             }
+        }
+    }
+
+    private record Detail(Code code, String message, String exceptionType) {
+    }
+
+    /** Diagnostic operations with fixed messages. Exception payloads may contain application data. */
+    public enum Failure {
+        REGISTER_DRIVER(Code.INSTRUMENTATION_FAILED, "Could not register the InspectSQL JDBC driver"),
+        START_MONITORING(Code.INSTRUMENTATION_FAILED, "Could not initialize JDBC observation"),
+        REGISTER_SHUTDOWN_HOOK(Code.INSTRUMENTATION_FAILED, "Could not register the InspectSQL shutdown hook"),
+        REMOVE_SHUTDOWN_HOOK(Code.INSTRUMENTATION_FAILED, "Could not remove the InspectSQL shutdown hook"),
+        WRAP_CONNECTION(Code.INSTRUMENTATION_FAILED, "Could not wrap the JDBC connection for observation"),
+        CREATE_JDBC_PROXY(Code.INSTRUMENTATION_FAILED, "Could not create a JDBC observation proxy"),
+        CAPTURE_EXECUTION(Code.INSTRUMENTATION_FAILED, "Could not capture JDBC execution metadata"),
+        READ_CONFIGURATION(Code.CONFIGURATION_READ_FAILED, "Could not read InspectSQL JVM system properties"),
+        RESOLVE_DIAGNOSTICS_FILE(Code.INVALID_DIAGNOSTICS_FILE, "inspectsql.diagnostics.file must be a valid filesystem path"),
+        INITIALIZE_EVENT_LOG(Code.EVENT_LOG_FAILED, "Could not initialize SLF4J event logging"),
+        WRITE_EVENT_LOG(Code.EVENT_LOG_FAILED, "Could not send a notable execution to the SLF4J logger"),
+        VALIDATE_REPORT_CONFIGURATION(Code.INVALID_REPORT_CONFIGURATION, "Could not validate report configuration"),
+        START_REPORTER(Code.REPORT_FAILED, "Could not start the report worker"),
+        SCHEDULE_FINAL_REPORT(Code.REPORT_FAILED, "Could not schedule the final report"),
+        WAIT_FOR_REPORTER(Code.REPORT_SHUTDOWN_INTERRUPTED, "Interrupted while waiting for the report worker to shut down"),
+        BUILD_REPORT(Code.REPORT_FAILED, "Could not build the report from query snapshots"),
+        WRITE_REPORT_FILE(Code.REPORT_FAILED, "Could not publish the report file"),
+        WRITE_REPORT_STDOUT(Code.REPORT_FAILED, "Could not write the report to stdout"),
+        WRITE_REPORT_STDERR(Code.REPORT_FAILED, "Could not write the report to stderr"),
+        CREATE_ANALYZER(Code.INVALID_CONFIGURATION, "Could not initialize the query analyzer"),
+        READ_ANALYSIS_REVISION(Code.ANALYSIS_FAILED, "Could not read the query analyzer revision"),
+        ANALYZE_STATEMENT(Code.ANALYSIS_FAILED, "The query analyzer failed while processing a statement"),
+        START_OBSERVATION_WORKER(Code.WORKER_FAILED, "Could not start the observation worker"),
+        RUN_OBSERVATION_WORKER(Code.WORKER_FAILED, "The observation worker failed while processing an execution"),
+        WAIT_FOR_OBSERVATION_WORKER(Code.WORKER_FAILED, "Could not wait for the observation worker to shut down");
+
+        private final Code code;
+        private final String message;
+
+        Failure(Code code, String message) {
+            this.code = code;
+            this.message = message;
+        }
+
+        private Detail detail(Throwable error) {
+            return new Detail(code, message, error.getClass().getName());
         }
     }
 
@@ -211,9 +274,11 @@ public final class ObservationLog {
         INVALID_DIAGNOSTICS_FILE("WARN"),
         INVALID_INSPECTOR_CONFIGURATION("WARN"),
         INVALID_EVENT_CONFIGURATION("WARN"),
+        EVENT_LOG_FAILED("WARN"),
         INVALID_REPORT_CONFIGURATION("WARN"),
         REPORT_FAILED("ERROR"),
         REPORT_SHUTDOWN_TIMEOUT("WARN"),
+        REPORT_SHUTDOWN_INTERRUPTED("WARN"),
         INVALID_DURATION("WARN"),
         QUEUE_FULL("WARN"),
         CATALOG_FULL("WARN"),

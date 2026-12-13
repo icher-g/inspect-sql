@@ -57,6 +57,7 @@ class InspectSqlDriverTest {
         }
         var contents = Files.readString(diagnostics);
         assertTrue(contents.contains("WARN INVALID_INSPECTOR_CONFIGURATION"), contents);
+        assertTrue(contents.contains("message=\"inspectsql.inspectors contains an unknown inspector ID\""), contents);
         assertFalse(contents.contains("unknown-inspector"), contents);
     }
 

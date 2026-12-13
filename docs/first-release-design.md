@@ -92,8 +92,10 @@ to `inspectsql-<source>-diagnostics.log` in the working directory. An explicit
 with the source ID on each entry. A separate worker batches repeated warnings
 and errors and creates the file on the first write. A JDBC registration failure
 uses `inspectsql-diagnostics.log` by default and is written directly without
-starting either worker or registering a shutdown hook. Diagnostic output excludes
-SQL, bind values, and exception text.
+starting either worker or registering a shutdown hook. Diagnostics identify the
+failed operation and the exception type for caught runtime failures. Validation
+errors name the setting and its requirement. Diagnostic output excludes SQL,
+bind values, supplied configuration values, and raw exception text.
 An unwritable destination is reflected in `diagnosticWriteFailures` in the
 snapshot. An invalid `inspectsql.diagnostics.file` path uses the default
 diagnostics files and records `INVALID_DIAGNOSTICS_FILE`.
@@ -356,18 +358,22 @@ execution observations. The source snapshot counts structural findings per
 pattern under its analysis revision. Newly discovered findings and analysis failures
 may become event kinds later if there is a use case for alerting on them.
 
-Optional SLF4J logging emits a concise record for a selected notable event.
-Include the full pattern ID when available and safe fields such as duration or
-SQLState. Here is a record with the pattern ID abbreviated for readability.
+Optional SLF4J logging emits a WARN record through
+`io.github.icherg.inspectsql.events`. Records identify the driver runtime,
+source, and full retained pattern ID, with elapsed nanoseconds and a validated
+SQLState when available. A failed call uses `execution_failure`, including
+when it also meets the slow threshold. A missing pattern ID carries a reason
+for unavailable analysis or catalog overflow. The pattern ID below is abbreviated.
 
 ```text
-2026-11-29T10:42:19Z event=slow_execution runtime=run-42 source=postgresql query=pg:v1:8c2a... durationMs=35
+event=slow_execution runtime=run-42 source=postgresql elapsedNanos=35000000 query=pg:v1:8c2a...
 ```
 
-Apply a global rate limit and expose suppression counts in the snapshot.
-Aggregate every processed execution even when a notable event is evicted or its
-log record is suppressed. The application controls the log file, routing, and
-rotation through its logging backend.
+One rolling-minute limit is shared by every source in the driver runtime.
+Each source snapshot exposes its own `suppressedEventLogs` count for records
+denied by that limit. Each processed execution still contributes to statistics,
+including when its log is suppressed or its event ages out. The application
+controls the log file, routing, and rotation through its logging backend.
 
 ### Deployment configuration
 
@@ -401,9 +407,12 @@ The snapshot API supports application-controlled inspection and export.
 | `inspectsql.report.max-sql-characters` | `65536` | Limits the displayed normalized SQL per pattern, measured in UTF-16 code units. A positive value sets the limit and `0` includes the full normalized SQL. |
 | `inspectsql.events.capacity` | `100` | A positive count bounds the recent-event history per source. |
 | `inspectsql.events.slow-threshold` | `PT1S` | A positive ISO-8601 duration sets the minimum JDBC call time for a slow event. Failed calls always qualify. |
+| `inspectsql.events.log.enabled` | `false` | Enables SLF4J notable-event logs independently of event retention and automatic reporting. |
+| `inspectsql.events.log.max-per-minute` | `10` | A positive integer limits log records per rolling minute across all sources in the driver runtime. |
 
-If either event setting is invalid, the driver uses the default capacity and
-slow threshold and records `INVALID_EVENT_CONFIGURATION`.
+Invalid event retention settings restore the default capacity and slow
+threshold. Invalid logging settings disable event logging. Both cases record
+`INVALID_EVENT_CONFIGURATION` with the property name and its validation requirement.
 
 The default opt-in URL produces a text report on graceful shutdown. A
 long-running service can refresh the active HTML report every minute and

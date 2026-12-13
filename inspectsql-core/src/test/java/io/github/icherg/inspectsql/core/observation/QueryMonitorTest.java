@@ -203,7 +203,27 @@ class QueryMonitorTest {
         var contents = Files.readString(log);
         assertTrue(contents.contains("WARN INVALID_DURATION"), contents);
         assertTrue(contents.contains("ERROR ANALYSIS_FAILED runtime=" + snapshot.runtimeId()), contents);
+        assertTrue(contents.contains("message=\"The query analyzer failed while processing a statement\""), contents);
+        assertTrue(contents.contains("exception=java.lang.IllegalStateException"), contents);
         assertFalse(contents.contains("private"), contents);
+    }
+
+    @Test
+    void disclosesTheEventLoggingFailureWithoutStoppingObservation() throws Exception {
+        var log = logDirectory.resolve("diagnostics.log");
+        try (var monitor = QueryMonitor.withEvents(log(log), analyzer, EVENT_LIMITS, (runtimeId, sourceId, event) -> {
+            throw new NoClassDefFoundError("private backend details");
+        })) {
+            assertTrue(monitor.recordExecution("SELECT 1", 10, true, QUERY_DETAILS));
+            assertTrue(monitor.recordExecution("SELECT 1", 20, false, QUERY_DETAILS));
+            awaitObservations(monitor);
+            assertEquals(2, monitor.snapshot().delivery().processed());
+        }
+        var diagnostics = Files.readString(log);
+        assertTrue(diagnostics.contains("WARN EVENT_LOG_FAILED"), diagnostics);
+        assertTrue(diagnostics.contains("message=\"Could not send a notable execution to the SLF4J logger\""), diagnostics);
+        assertTrue(diagnostics.contains("exception=java.lang.NoClassDefFoundError"), diagnostics);
+        assertFalse(diagnostics.contains("private backend details"), diagnostics);
     }
 
     @Test

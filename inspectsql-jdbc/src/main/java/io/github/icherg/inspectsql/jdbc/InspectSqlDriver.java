@@ -4,6 +4,7 @@ import io.github.icherg.inspectsql.core.analysis.QueryInspectors;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
 import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
+import io.github.icherg.inspectsql.core.observation.ObservationLog.Failure;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 
@@ -29,7 +30,7 @@ public final class InspectSqlDriver implements Driver {
             var driver = new InspectSqlDriver();
             DriverManager.registerDriver(driver, () -> driver.closeRuntime(false));
         } catch (SQLException | RuntimeException e) {
-            logStartupFailure(null);
+            logStartupFailure(null, Failure.REGISTER_DRIVER, e);
         }
     }
 
@@ -38,18 +39,19 @@ public final class InspectSqlDriver implements Driver {
     private Configuration configuration = Configuration.defaults();
     private Path diagnosticsPath;
     private ObservationLog runtimeDiagnostics;
+    private QueryMonitor.EventLogger eventLogger;
     private RuntimeReporter reporter;
     private Thread shutdownHook;
     private boolean monitoringStopped;
 
-    private static void logStartupFailure(String sourceId) {
+    private static void logStartupFailure(String sourceId, Failure operation, Throwable error) {
         Path path;
         try {
             path = Configuration.fromSystemProperties().getDiagnosticsFile();
         } catch (RuntimeException e) {
             path = null;
         }
-        ObservationLog.recordStartupFailure(sourceId, path);
+        ObservationLog.recordStartupFailure(sourceId, path, operation, error);
     }
 
     private static String subprotocol(String url) {
@@ -75,31 +77,45 @@ public final class InspectSqlDriver implements Driver {
     }
 
     private void configureRuntime() {
-        boolean readFailed = false;
+        RuntimeException readFailure = null;
         try {
             configuration = Configuration.fromSystemProperties();
         } catch (RuntimeException e) {
             configuration = Configuration.defaults();
-            readFailed = true;
+            readFailure = e;
         }
 
-        boolean invalidDiagnosticsFile = false;
+        InvalidPathException invalidDiagnosticsFile = null;
         try {
             diagnosticsPath = configuration.getDiagnosticsFile();
         } catch (InvalidPathException e) {
             diagnosticsPath = null;
-            invalidDiagnosticsFile = true;
+            invalidDiagnosticsFile = e;
         }
 
         runtimeDiagnostics = new ObservationLog(runtimeId, null, diagnosticsPath);
-        if (readFailed) {
-            runtimeDiagnostics.recordConfigurationReadFailure();
+        if (readFailure != null) {
+            runtimeDiagnostics.recordFailure(Failure.READ_CONFIGURATION, readFailure);
         }
-        if (invalidDiagnosticsFile) {
-            runtimeDiagnostics.recordInvalidDiagnosticsFile();
+        if (invalidDiagnosticsFile != null) {
+            runtimeDiagnostics.recordFailure(Failure.RESOLVE_DIAGNOSTICS_FILE, invalidDiagnosticsFile);
         }
-        if (configuration.hasInvalidEventSettings()) {
-            runtimeDiagnostics.recordEventConfigurationFailure();
+        var eventLimitsError = configuration.getEventLimitsError();
+        if (eventLimitsError != null) {
+            runtimeDiagnostics.recordEventConfigurationFailure(eventLimitsError);
+        }
+        configureEventLogging();
+    }
+
+    private void configureEventLogging() {
+        try {
+            if (configuration.isEventLogEnabled()) {
+                eventLogger = new NotableEventLogger(configuration.getEventLogMaxPerMinute());
+            }
+        } catch (Configuration.InvalidSetting e) {
+            runtimeDiagnostics.recordEventLogConfigurationFailure(e.getMessage());
+        } catch (RuntimeException | LinkageError e) {
+            runtimeDiagnostics.recordFailure(Failure.INITIALIZE_EVENT_LOG, e);
         }
     }
 
@@ -109,11 +125,12 @@ public final class InspectSqlDriver implements Driver {
         try {
             analyzer = JdbcDialects.analyzerFor(
                 sourceId,
-                QueryInspectors.configured(configuration, diagnostics::recordInspectorConfigurationFailure));
+                QueryInspectors.configuredWithDiagnostics(configuration, diagnostics::recordInspectorConfigurationFailure));
         } catch (RuntimeException e) {
+            diagnostics.recordFailure(Failure.CREATE_ANALYZER, e);
             analyzer = null;
         }
-        return QueryMonitor.withEvents(diagnostics, analyzer, configuration.getEventLimits());
+        return QueryMonitor.withEvents(diagnostics, analyzer, configuration.getEventLimits(), eventLogger);
     }
 
     /**
@@ -141,10 +158,11 @@ public final class InspectSqlDriver implements Driver {
                 var hook = new Thread(() -> closeRuntime(true), "inspectsql-shutdown");
                 Runtime.getRuntime().addShutdownHook(hook);
                 shutdownHook = hook;
-                reporter = RuntimeReporter.start(configuration, this::snapshots, runtimeDiagnostics, runtimeId);
             } catch (RuntimeException e) {
-                monitor.recordInstrumentationFailure();
+                runtimeDiagnostics.recordFailure(Failure.REGISTER_SHUTDOWN_HOOK, e);
+                return monitor;
             }
+            reporter = RuntimeReporter.start(configuration, this::snapshots, runtimeDiagnostics, runtimeId);
         }
         return monitor;
     }
@@ -170,7 +188,7 @@ public final class InspectSqlDriver implements Driver {
             try {
                 Runtime.getRuntime().removeShutdownHook(hook);
             } catch (RuntimeException e) {
-                active.forEach(QueryMonitor::recordInstrumentationFailure);
+                runtimeDiagnostics.recordFailure(Failure.REMOVE_SHUTDOWN_HOOK, e);
             }
         }
         try {
@@ -211,10 +229,10 @@ public final class InspectSqlDriver implements Driver {
             return monitor == null ? driverConnection : ObservedConnection.wrap(driverConnection, monitor);
         } catch (RuntimeException e) {
             if (monitor == null) {
-                logStartupFailure(sourceId);
+                logStartupFailure(sourceId, Failure.START_MONITORING, e);
             }
             else {
-                monitor.recordInstrumentationFailure();
+                monitor.recordFailure(Failure.WRAP_CONNECTION, e);
             }
             return driverConnection;
         }

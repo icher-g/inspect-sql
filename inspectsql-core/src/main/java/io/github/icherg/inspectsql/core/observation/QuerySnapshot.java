@@ -22,13 +22,22 @@ public record QuerySnapshot(
     @Nullable String sourceId,
     @Nullable String analysisRevision,
     List<ExecutionEvent> events,
-    long evictedEvents
+    long evictedEvents,
+    long suppressedEventLogs
 ) {
     public QuerySnapshot {
         catalog = Map.copyOf(catalog);
         statistics = Map.copyOf(statistics);
         unavailable = Map.copyOf(unavailable);
         events = List.copyOf(events);
+    }
+
+    public QuerySnapshot(UUID runtimeId, Instant capturedAt, Map<String, QueryPattern> catalog,
+                         Map<String, ExecutionStatistics> statistics, Map<QueryAnalysis.Reason, ExecutionStatistics> unavailable,
+                         @Nullable ExecutionStatistics overflow, Delivery delivery, long diagnosticWriteFailures,
+                         @Nullable String sourceId, @Nullable String analysisRevision, List<ExecutionEvent> events,
+                         long evictedEvents) {
+        this(runtimeId, capturedAt, catalog, statistics, unavailable, overflow, delivery, diagnosticWriteFailures, sourceId, analysisRevision, events, evictedEvents, 0);
     }
 
     public record Delivery(long accepted, long processed, long dropped, long abandoned) {

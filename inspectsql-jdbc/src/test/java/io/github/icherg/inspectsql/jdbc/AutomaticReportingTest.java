@@ -50,6 +50,8 @@ class AutomaticReportingTest {
         assertEquals(3, source(output.stderr()).path("coverage").path("delivery").path("processed").asInt());
         var diagnostics = Files.readString(directory.resolve("inspectsql-diagnostics.log"));
         assertTrue(diagnostics.contains("WARN INVALID_DIAGNOSTICS_FILE"), diagnostics);
+        assertTrue(diagnostics.contains("message=\"inspectsql.diagnostics.file must be a valid filesystem path\""), diagnostics);
+        assertTrue(diagnostics.contains("exception=java.nio.file.InvalidPathException"), diagnostics);
         assertFalse(diagnostics.contains("private_diagnostics_marker"), diagnostics);
     }
 
@@ -61,6 +63,8 @@ class AutomaticReportingTest {
         assertTrue(output.stderr().isEmpty(), output.stderr());
         var diagnostics = Files.readString(directory.resolve("inspectsql-diagnostics.log"));
         assertTrue(diagnostics.contains("WARN CONFIGURATION_READ_FAILED"), diagnostics);
+        assertTrue(diagnostics.contains("message=\"Could not read InspectSQL JVM system properties\""), diagnostics);
+        assertTrue(diagnostics.contains("exception=java.lang.SecurityException"), diagnostics);
         assertFalse(diagnostics.contains("private_property_reader_marker"), diagnostics);
     }
 
@@ -146,6 +150,79 @@ class AutomaticReportingTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"json", "html"})
+    void correlatesLogsWithReportsWhileCappingRepeatedFailures(String format) throws Exception {
+        var file = directory.resolve("report." + format);
+        var output = launch(URL, "notable-events", "report.destination=file", "report.file=" + file,
+            "report.format=" + format, "events.capacity=1", "events.slow-threshold=PT1H",
+            "events.log.enabled=true", "events.log.max-per-minute=2");
+        var logs = output.stdout();
+        assertTrue(output.stderr().isEmpty(), output.stderr());
+        var lines = logs.lines().filter(line -> line.contains("event=execution_failure")).toList();
+        assertEquals(2, lines.size(), logs);
+        assertTrue(lines.getFirst().contains("source=h2"), logs);
+        assertTrue(lines.getFirst().contains("elapsedNanos="), logs);
+        assertTrue(lines.getFirst().endsWith("sqlState=22018"), logs);
+        assertTrue(lines.getLast().contains("reason=UNSUPPORTED_SQL"), logs);
+        assertFalse(lines.getLast().contains("query="), logs);
+        assertPrivateValuesAbsent(logs);
+        assertFalse(logs.contains("SELECT"), logs);
+        String id = lines.getFirst().split(" query=")[1].split(" ")[0];
+        String runtime = lines.getFirst().split(" runtime=")[1].split(" ")[0];
+
+        var report = Files.readString(file);
+        if ("json".equals(format)) {
+            var sources = JSON.readTree(report).path("sources");
+            var h2 = sources.get(0);
+            var alias = sources.get(1);
+            assertEquals(runtime, h2.path("runtimeId").asText());
+            assertEquals(runtime, alias.path("runtimeId").asText());
+            assertEquals("h2alias", alias.path("sourceId").asText());
+            var coverage = h2.path("coverage");
+            assertEquals(6, coverage.path("delivery").path("processed").asInt());
+            assertEquals(4, coverage.path("evictedEvents").asInt());
+            assertEquals(3, coverage.path("suppressedEventLogs").asInt());
+            assertEquals(1, alias.path("coverage").path("suppressedEventLogs").asInt());
+            assertEquals(1, alias.path("events").size());
+            assertEquals(1, h2.path("events").size());
+            assertEquals(id, h2.path("events").get(0).path("patternId").asText());
+            var catalog = h2.path("catalog");
+            assertTrue(catalog.valueStream().anyMatch(pattern -> id.equals(pattern.path("patternId").asText()) &&
+                pattern.path("sql").asText().contains("CAST")));
+            var failures = h2.path("statistics").valueStream()
+                .filter(pattern -> id.equals(pattern.path("patternId").asText())).findFirst().orElseThrow();
+            assertEquals(4, failures.path("execution").path("invocations").path("failures").asInt());
+        } else {
+            assertTrue(report.contains("id=\"source-" + runtime + ":h2:" + id + "\""));
+            assertTrue(report.contains("Suppressed notable-event logs</dt><dd>3</dd>"));
+        }
+        assertPrivateValuesAbsent(report);
+    }
+
+    @Test
+    void enablesLogsIndependentlyOfAutomaticReports() throws Exception {
+        var output = launch(URL, "shutdown", "report.enabled=false", "events.log.enabled=true",
+            "events.slow-threshold=PT0.000000001S");
+        assertEquals(1, output.stdout().lines().filter(line -> line.contains("event=slow_execution")).count());
+        assertEquals(2, output.stdout().lines().filter(line -> line.contains("event=execution_failure")).count());
+        assertFalse(output.stdout().contains("InspectSQL |"), output.stdout());
+    }
+
+    @Test
+    void invalidLogSettingsLeaveEventRetentionActive() throws Exception {
+        var output = launch(URL, "shutdown", "report.format=json", "events.capacity=1", "events.slow-threshold=PT1H",
+            "events.log.enabled=true", "events.log.max-per-minute=private_setting");
+        var report = source(output.stdout());
+        assertEquals(1, report.path("events").size());
+        assertEquals(1, report.path("coverage").path("evictedEvents").asInt());
+        assertEquals(0, report.path("coverage").path("suppressedEventLogs").asInt());
+        var diagnostics = Files.readString(directory.resolve("diagnostics.log"));
+        assertTrue(diagnostics.contains("WARN INVALID_EVENT_CONFIGURATION"), diagnostics);
+        assertTrue(diagnostics.contains("message=\"inspectsql.events.log.max-per-minute must be an integer from 1 to "), diagnostics);
+        assertFalse(diagnostics.contains("private_setting"), diagnostics);
+    }
+
+    @ParameterizedTest
     @CsvSource({"4, OMITTED_SIZE_LIMIT", "0, AVAILABLE"})
     void respectsTheConfiguredSqlDisplayLimit(int limit, String status) throws Exception {
         var output = launch(URL, "shutdown", "report.format=json", "report.max-sql-characters=" + limit);
@@ -159,7 +236,8 @@ class AutomaticReportingTest {
 
     @Test
     void invalidEventSettingsUseTheDefaultLimitsAndKeepReporting() throws Exception {
-        var output = launch(URL, "shutdown", "report.format=json", "events.capacity=1", "events.slow-threshold=PT0S");
+        var output = launch(URL, "shutdown", "report.format=json", "events.capacity=1", "events.slow-threshold=PT0S",
+            "events.log.enabled=private_flag");
         var report = source(output.stdout());
         var coverage = report.path("coverage");
         assertEquals(3, coverage.path("delivery").path("processed").asInt());
@@ -173,7 +251,10 @@ class AutomaticReportingTest {
         }
         assertEquals(2, failures);
         var diagnostics = Files.readString(directory.resolve("diagnostics.log"));
-        assertTrue(diagnostics.contains("WARN INVALID_EVENT_CONFIGURATION"), diagnostics);
+        assertEquals(2, diagnostics.lines().filter(line -> line.contains("WARN INVALID_EVENT_CONFIGURATION")).count(), diagnostics);
+        assertTrue(diagnostics.contains("message=\"inspectsql.events.slow-threshold must be a positive ISO-8601 duration"), diagnostics);
+        assertTrue(diagnostics.contains("message=\"inspectsql.events.log.enabled must be true or false\""), diagnostics);
+        assertFalse(diagnostics.contains("private_flag"), diagnostics);
     }
 
     @ParameterizedTest
@@ -203,6 +284,7 @@ class AutomaticReportingTest {
         }
         var diagnostics = Files.readString(directory.resolve("diagnostics.log"));
         assertEquals(enabled, diagnostics.contains("WARN INVALID_INSPECTOR_CONFIGURATION"), diagnostics);
+        assertEquals(enabled, diagnostics.contains("message=\"inspectsql.inspectors.inspectsql.structure.rowMultiplication must be true or false\""), diagnostics);
         assertFalse(diagnostics.contains("invalid_private_value"), diagnostics);
     }
 
@@ -277,7 +359,10 @@ class AutomaticReportingTest {
         try (var files = Files.list(directory)) {
             assertFalse(files.anyMatch(path -> path.getFileName().toString().startsWith(".inspectsql-")));
         }
-        assertTrue(Files.readString(directory.resolve("diagnostics.log")).contains("REPORT_FAILED"));
+        var diagnostics = Files.readString(directory.resolve("diagnostics.log"));
+        assertTrue(diagnostics.contains("REPORT_FAILED"), diagnostics);
+        assertTrue(diagnostics.contains("message=\"Could not publish the report file\""), diagnostics);
+        assertTrue(diagnostics.contains("exception=java.nio.file."), diagnostics);
     }
 
     @Test
@@ -388,6 +473,27 @@ class AutomaticReportingTest {
                 expectFailure(query::executeQuery);
                 expectFailure(() -> statement.executeQuery("NOT SQL unique_parser_marker"));
                 switch (args[1]) {
+                    case "notable-events" -> {
+                        for (int i = 0; i < 3; i++) {
+                            expectFailure(query::executeQuery);
+                        }
+                        var driver = (InspectSqlDriver) DriverManager.getDriver(url);
+                        InspectSqlDriverTest.awaitSnapshots(driver, 6);
+                        DriverManager.registerDriver(new org.h2.Driver() {
+                            @Override
+                            public java.sql.Connection connect(String nativeUrl, Properties info) throws SQLException {
+                                if (nativeUrl.startsWith("jdbc:h2alias:")) {
+                                    return super.connect("jdbc:h2:" + nativeUrl.substring("jdbc:h2alias:".length()), info);
+                                }
+                                return null;
+                            }
+                        });
+                        try (var second = DriverManager.getConnection("jdbc:inspectsql:h2alias:mem:second");
+                             var secondQuery = second.prepareStatement("SELECT CAST(? AS INTEGER) AS result")) {
+                            secondQuery.setString(1, "unique_bind_marker");
+                            expectFailure(secondQuery::executeQuery);
+                        }
+                    }
                     case "deregister" -> {
                         DriverManager.deregisterDriver(DriverManager.getDriver(url));
                         System.err.println("stderr still works");
@@ -434,8 +540,8 @@ class AutomaticReportingTest {
             }
         }
 
-        private static void expectFailure(Query execution) throws SQLException {
-            try (var unexpected = execution.execute()) {
+        private static void expectFailure(Query execution) {
+            try (var ignored = execution.execute()) {
                 throw new IllegalStateException("Expected JDBC to reject the query");
             } catch (SQLException expected) {
                 // The report should only include safe error metadata.

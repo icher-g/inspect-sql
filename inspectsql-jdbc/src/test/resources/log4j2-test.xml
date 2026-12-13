@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Let the JDBC shutdown hook drain its pending events before the JVM exits. -->
+<Configuration shutdownHook="disable">
+    <Appenders>
+        <Console name="Stdout" target="SYSTEM_OUT">
+            <PatternLayout pattern="%msg%n" />
+        </Console>
+    </Appenders>
+    <Loggers>
+        <Root level="WARN">
+            <AppenderRef ref="Stdout" />
+        </Root>
+    </Loggers>
+</Configuration>

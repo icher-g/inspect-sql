@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Keep the console appender available while InspectSQL drains observations at shutdown. -->
+<Configuration shutdownHook="disable">
+    <Appenders>
+        <Console name="Stderr" target="SYSTEM_ERR">
+            <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level %logger - %msg%n" />
+        </Console>
+    </Appenders>
+    <Loggers>
+        <Root level="WARN">
+            <AppenderRef ref="Stderr" />
+        </Root>
+    </Loggers>
+</Configuration>

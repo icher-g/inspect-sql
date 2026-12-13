@@ -21,6 +21,8 @@
         <junit.version>5.10.3</junit.version>
         <postgresql.version>42.7.15</postgresql.version>
         <h2.version>2.5.252</h2.version>
+        <slf4j.version>2.0.20</slf4j.version>
+        <log4j.version>2.26.1</log4j.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     </properties>

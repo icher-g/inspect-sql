@@ -21,6 +21,7 @@ public final class WorkloadSimulator {
 
     public static void main(String[] args) throws SQLException {
         configureReport();
+        System.getProperties().putIfAbsent(Configuration.EVENTS_PREFIX + "log.enabled", "true");
         var url = System.getProperty("simulator.jdbc.url", "jdbc:inspectsql:h2:mem:inspectsql_simulator");
         var user = System.getProperty("simulator.jdbc.user", "sa");
         var password = System.getenv().getOrDefault("SIMULATOR_JDBC_PASSWORD", "");

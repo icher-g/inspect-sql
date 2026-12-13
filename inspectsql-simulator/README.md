@@ -22,6 +22,25 @@ The joined pattern reports
 `WILDCARD_PROJECTION`, `ROW_MULTIPLICATION`, and `LARGE_IN_LIST` once per
 execution under the default rule settings.
 
+## See notable execution warnings
+
+The simulator enables notable-event logging by default. Its bundled Log4j 2
+configuration writes `WARN` records from `io.github.icherg.inspectsql.events`
+to standard error. The expected integer conversion failures produce
+`event=execution_failure` warnings. Copy the full `query` value from a warning
+into the HTML report's pattern search to find the query and its statistics.
+
+To save the warnings, redirect standard error:
+
+```shell
+java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar 2> simulator-warnings.log
+```
+
+Set `-Dinspectsql.events.log.enabled=false` to disable the warnings or
+`-Dinspectsql.events.log.max-per-minute=20` to change the default cap of 10.
+
+## View and export reports
+
 To print the text report to standard output, select text:
 
 ```shell

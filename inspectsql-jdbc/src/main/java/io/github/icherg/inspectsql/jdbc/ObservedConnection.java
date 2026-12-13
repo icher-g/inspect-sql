@@ -2,6 +2,7 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.observation.ExecutionDetails;
 import io.github.icherg.inspectsql.core.observation.ExecutionDetails.Kind;
+import io.github.icherg.inspectsql.core.observation.ObservationLog.Failure;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.UpdateCounts;
 
@@ -90,7 +91,7 @@ final class ObservedConnection {
                 return handler.invoke(proxy, method, args);
             }));
         } catch (RuntimeException e) {
-            monitor.recordInstrumentationFailure();
+            monitor.recordFailure(Failure.CREATE_JDBC_PROXY, e);
             return delegate;
         }
     }
@@ -197,8 +198,8 @@ final class ObservedConnection {
                 var details = new ExecutionDetails(kind, sqlFailure == null ? null : sqlFailure.getSQLState(),
                     sqlFailure == null ? null : sqlFailure.getErrorCode(), entries, counts);
                 monitor.recordExecution(sql, elapsed, failure != null, details);
-            } catch (RuntimeException ignored) {
-                monitor.recordInstrumentationFailure();
+            } catch (RuntimeException e) {
+                monitor.recordFailure(Failure.CAPTURE_EXECUTION, e);
             }
         }
 

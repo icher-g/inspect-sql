@@ -20,6 +20,21 @@ minutes. At each boundary the driver saves the completed window as a
 timestamped snapshot and keeps earlier files. Each snapshot contains
 cumulative statistics and the events still retained when it was taken.
 
+## Correlate application logs with reports
+
+Set `-Dinspectsql.events.log.enabled=true` to send slow and failed execution
+records to the `io.github.icherg.inspectsql.events` SLF4J logger at WARN. Use
+your application's SLF4J provider to route the records. Set
+`-Dinspectsql.events.log.max-per-minute=20` to change the default limit of 10
+records per rolling minute across all sources in one driver runtime. Event
+retention and report publication have their own settings.
+
+Copy the full `query` value into the HTML pattern search or look up `patternId`
+in the JSON catalog. Use `runtime` and `source` to find the matching snapshot.
+Older events can age out while their patterns remain searchable. If a report
+filter omits the pattern, look in an earlier export that retained it. Snapshots
+and reports count rate-limited logs separately from evicted events.
+
 ## Status
 
 The core analyzes SQL using a supplied SQM dialect profile. It returns a stable
@@ -123,8 +138,8 @@ and expandable details with recent slow or failed calls. The relation inventory
 shows read and write usage. Use `JsonInspectWriter` to export the same source
 snapshot using schema version 1, nanosecond durations, and UTC timestamps.
 Each source has a catalog, statistics and retained events linked by
-`patternId`. Coverage includes observation loss, catalog overflow, and
-event evictions. `filterPatterns(...)` keeps linked statistics and events
+`patternId`. Coverage includes observation loss, catalog overflow,
+event evictions, and rate-limited event logs. `filterPatterns(...)` keeps linked statistics and events
 with the selected patterns and counts the omissions.
 
 Reports default to 65,536 characters of normalized SQL per pattern. Set

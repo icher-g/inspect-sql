@@ -311,6 +311,7 @@ public final class HtmlInspectWriter implements InspectWriter {
             field(html, "Overflow calls without retained patterns", coverage.overflow());
             field(html, "Diagnostic write failures", coverage.diagnosticWriteFailures());
             field(html, "Evicted notable events", coverage.evictedEvents());
+            field(html, "Suppressed notable-event logs", coverage.suppressedEventLogs());
             field(html, "Retained notable events in this report", report.events().size());
             field(html, "Omitted patterns and their statistics", report.omittedPatterns());
             field(html, "Omitted linked events", report.omittedEvents());

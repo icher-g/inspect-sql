@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -29,22 +30,22 @@ public final class Configuration {
     private static final Configuration DEFAULTS = new Configuration(Map.of());
     private final Map<String, String> properties;
     private final EventLimits eventLimits;
-    private final boolean invalidEventSettings;
+    private final @Nullable String eventLimitsError;
 
     private Configuration(Map<String, String> properties) {
         this.properties = Map.copyOf(properties);
         EventLimits limits;
-        boolean invalid = false;
+        String error = null;
         try {
             limits = new EventLimits(
                 integerProperty(EVENTS_PREFIX + "capacity", 1, DEFAULT_EVENT_LIMITS.capacity()),
                 durationProperty(EVENTS_PREFIX + "slow-threshold", DEFAULT_EVENT_LIMITS.slowThreshold()));
         } catch (InvalidSetting e) {
             limits = DEFAULT_EVENT_LIMITS;
-            invalid = true;
+            error = e.getMessage();
         }
         this.eventLimits = limits;
-        this.invalidEventSettings = invalid;
+        this.eventLimitsError = error;
     }
 
     public static Configuration defaults() {
@@ -71,11 +72,11 @@ public final class Configuration {
         return of(values);
     }
 
-    private static <T> T withFallback(Supplier<T> read, T fallback, Runnable onInvalidConfiguration) {
+    private static <T> T withFallback(Supplier<T> read, T fallback, Consumer<String> onInvalidConfiguration) {
         try {
             return read.get();
         } catch (InvalidSetting e) {
-            onInvalidConfiguration.run();
+            onInvalidConfiguration.accept(e.getMessage());
             return fallback;
         }
     }
@@ -169,8 +170,16 @@ public final class Configuration {
         return eventLimits;
     }
 
-    public boolean hasInvalidEventSettings() {
-        return invalidEventSettings;
+    public @Nullable String getEventLimitsError() {
+        return eventLimitsError;
+    }
+
+    public boolean isEventLogEnabled() {
+        return booleanProperty(EVENTS_PREFIX + "log.enabled", false);
+    }
+
+    public int getEventLogMaxPerMinute() {
+        return integerProperty(EVENTS_PREFIX + "log.max-per-minute", 1, 10);
     }
 
     public List<String> getInspectorIds() {
@@ -178,24 +187,24 @@ public final class Configuration {
         return Arrays.stream(selection.split(",")).map(String::strip).filter(id -> !id.isEmpty()).distinct().toList();
     }
 
-    public boolean isWildcardProjectionEnabled(Runnable onInvalidConfiguration) {
+    public boolean isWildcardProjectionEnabled(Consumer<String> onInvalidConfiguration) {
         return inspectorFlag("wildcardProjection", onInvalidConfiguration);
     }
 
-    public boolean isRowMultiplicationEnabled(Runnable onInvalidConfiguration) {
+    public boolean isRowMultiplicationEnabled(Consumer<String> onInvalidConfiguration) {
         return inspectorFlag("rowMultiplication", onInvalidConfiguration);
     }
 
-    public boolean isLargeInListEnabled(Runnable onInvalidConfiguration) {
+    public boolean isLargeInListEnabled(Consumer<String> onInvalidConfiguration) {
         return inspectorFlag("largeInList", onInvalidConfiguration);
     }
 
-    public int getInListThreshold(Runnable onInvalidConfiguration) {
+    public int getInListThreshold(Consumer<String> onInvalidConfiguration) {
         int fallback = 100;
         return withFallback(() -> integerProperty(STRUCTURE_PREFIX + "inListThreshold", 0, fallback), fallback, onInvalidConfiguration);
     }
 
-    private boolean inspectorFlag(String key, Runnable onInvalidConfiguration) {
+    private boolean inspectorFlag(String key, Consumer<String> onInvalidConfiguration) {
         boolean fallback = true;
         return withFallback(() -> booleanProperty(STRUCTURE_PREFIX + key, fallback), fallback, onInvalidConfiguration);
     }

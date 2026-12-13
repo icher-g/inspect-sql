@@ -7,6 +7,7 @@ import io.sqm.core.walk.RecursiveNodeVisitor;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static io.github.icherg.inspectsql.core.analysis.InspectionResult.Location.Kind.*;
 import static io.github.icherg.inspectsql.core.analysis.InspectionResult.Severity.INFO;
@@ -23,7 +24,7 @@ public final class StructuralQueryInspector implements QueryInspector {
     private final boolean largeInList;
     private final int inListThreshold;
 
-    StructuralQueryInspector(Configuration configuration, Runnable onInvalidConfiguration) {
+    StructuralQueryInspector(Configuration configuration, Consumer<String> onInvalidConfiguration) {
         wildcardProjection = configuration.isWildcardProjectionEnabled(onInvalidConfiguration);
         rowMultiplication = configuration.isRowMultiplicationEnabled(onInvalidConfiguration);
         largeInList = configuration.isLargeInListEnabled(onInvalidConfiguration);

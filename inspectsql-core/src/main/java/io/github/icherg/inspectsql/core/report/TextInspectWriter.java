@@ -98,7 +98,8 @@ public final class TextInspectWriter implements InspectWriter {
                 .attribute("dropped", coverage.delivery().dropped()).attribute("abandoned", coverage.delivery().abandoned())
                 .attribute("unavailable", coverage.unavailable()).attribute("overflow", coverage.overflow()).newline();
             writer.append("Notable events").attribute("retained", report.events().size())
-                .attribute("evicted", coverage.evictedEvents()).attribute("omitted", report.omittedEvents()).newline();
+                .attribute("evicted", coverage.evictedEvents()).attribute("omitted", report.omittedEvents())
+                .attribute("suppressed logs", coverage.suppressedEventLogs()).newline();
             writer.append("Report coverage").attribute("omitted patterns", report.omittedPatterns())
                 .attribute("diagnostic write failures", coverage.diagnosticWriteFailures()).newline();
         }

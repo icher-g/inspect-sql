@@ -65,7 +65,7 @@ public record QueryReport(
         var unavailable = snapshot.unavailable().values().stream().mapToLong(ExecutionStatistics::executions).sum();
         var overflow = snapshot.overflow();
         var coverage = new Coverage(snapshot.capturedAt(), snapshot.delivery(), unavailable, overflow == null ? 0L : overflow.executions(),
-            snapshot.unavailable(), overflow, snapshot.diagnosticWriteFailures(), snapshot.evictedEvents());
+            snapshot.unavailable(), overflow, snapshot.diagnosticWriteFailures(), snapshot.evictedEvents(), snapshot.suppressedEventLogs());
         return new QueryReport(snapshot.runtimeId(), snapshot.sourceId(), snapshot.analysisRevision(), patterns,
             coverage, snapshot.events(), snapshot.statistics().size() - patterns.size(), 0);
     }
@@ -86,10 +86,17 @@ public record QueryReport(
         Map<QueryAnalysis.Reason, ExecutionStatistics> unavailableStatistics,
         @Nullable ExecutionStatistics overflowStatistics,
         long diagnosticWriteFailures,
-        long evictedEvents
+        long evictedEvents,
+        long suppressedEventLogs
     ) {
         public Coverage {
             unavailableStatistics = Map.copyOf(unavailableStatistics);
+        }
+
+        public Coverage(Instant capturedAt, QuerySnapshot.Delivery delivery, long unavailable, long overflow,
+                        Map<QueryAnalysis.Reason, ExecutionStatistics> unavailableStatistics,
+                        @Nullable ExecutionStatistics overflowStatistics, long diagnosticWriteFailures, long evictedEvents) {
+            this(capturedAt, delivery, unavailable, overflow, unavailableStatistics, overflowStatistics, diagnosticWriteFailures, evictedEvents, 0);
         }
     }
 

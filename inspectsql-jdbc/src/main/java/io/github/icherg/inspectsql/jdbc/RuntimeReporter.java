@@ -2,6 +2,7 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
+import io.github.icherg.inspectsql.core.observation.ObservationLog.Failure;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 import io.github.icherg.inspectsql.core.report.*;
 import org.jspecify.annotations.Nullable;
@@ -73,13 +74,13 @@ final class RuntimeReporter {
             diagnostics.recordReportConfigurationFailure(e.getMessage());
             return null;
         } catch (RuntimeException e) {
-            diagnostics.recordReportConfigurationFailure();
+            diagnostics.recordFailure(Failure.VALIDATE_REPORT_CONFIGURATION, e);
             return null;
         }
         try {
             return new RuntimeReporter(configuration, snapshots, diagnostics, runtimeId);
-        } catch (RuntimeException e) {
-            diagnostics.recordReportFailure();
+        } catch (RuntimeException | LinkageError e) {
+            diagnostics.recordFailure(Failure.START_REPORTER, e);
             return null;
         }
     }
@@ -144,7 +145,7 @@ final class RuntimeReporter {
             try {
                 worker.execute(this::publish);
             } catch (RuntimeException e) {
-                diagnostics.recordReportFailure();
+                diagnostics.recordFailure(Failure.SCHEDULE_FINAL_REPORT, e);
             }
         }
         worker.shutdown();
@@ -154,6 +155,9 @@ final class RuntimeReporter {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            diagnostics.recordFailure(Failure.WAIT_FOR_REPORTER, e);
+            worker.shutdownNow();
+            return;
         }
         diagnostics.recordReportTimeout();
         worker.shutdownNow();
@@ -176,6 +180,7 @@ final class RuntimeReporter {
     }
 
     private void publish(@Nullable Path file) {
+        var operation = Failure.BUILD_REPORT;
         try {
             int maxSqlCharacters = configuration.getReportMaxSqlCharacters();
             int patternLimit = configuration.getReportPatternLimit();
@@ -188,12 +193,21 @@ final class RuntimeReporter {
                 case JSON -> new JsonInspectWriter();
             };
             switch (configuration.getDestination()) {
-                case STDOUT -> writeStream(System.out, writer, reports);
-                case STDERR -> writeStream(System.err, writer, reports);
-                case FILE -> replaceFile(Objects.requireNonNull(file), writer, reports);
+                case STDOUT -> {
+                    operation = Failure.WRITE_REPORT_STDOUT;
+                    writeStream(System.out, writer, reports);
+                }
+                case STDERR -> {
+                    operation = Failure.WRITE_REPORT_STDERR;
+                    writeStream(System.err, writer, reports);
+                }
+                case FILE -> {
+                    operation = Failure.WRITE_REPORT_FILE;
+                    replaceFile(Objects.requireNonNull(file), writer, reports);
+                }
             }
         } catch (IOException | RuntimeException | LinkageError e) {
-            diagnostics.recordReportFailure();
+            diagnostics.recordFailure(operation, e);
         }
     }
 

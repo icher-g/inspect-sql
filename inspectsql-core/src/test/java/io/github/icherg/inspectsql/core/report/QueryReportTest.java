@@ -13,6 +13,7 @@ import io.sqm.parser.mysql.spi.MySqlSpecs;
 import io.sqm.parser.postgresql.spi.PostgresSpecs;
 import io.sqm.render.mysql.spi.MySqlDialect;
 import io.sqm.render.postgresql.spi.PostgresDialect;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -68,7 +69,7 @@ class QueryReportTest {
             for (var writer : List.of(new TextInspectWriter(), new HtmlInspectWriter(), new JsonInspectWriter())) {
                 var stream = new ByteArrayOutputStream() {
                     @Override
-                    public synchronized void write(byte[] bytes, int offset, int length) {
+                    public synchronized void write(byte @NonNull [] bytes, int offset, int length) {
                         assertTrue(length <= 16 * 1024, "Report bytes should arrive in bounded chunks");
                         super.write(bytes, offset, length);
                     }
@@ -192,7 +193,7 @@ class QueryReportTest {
             assertEquals("""
                 InspectSQL | runtime=%s | source=writer | analysis revision=%s
                 Observations | captured=%s | accepted=3 | processed=3 | dropped=0 | abandoned=0 | unavailable=0 | overflow=0
-                Notable events | retained=1 | evicted=0 | omitted=0
+                Notable events | retained=1 | evicted=0 | omitted=0 | suppressed logs=0
                 Report coverage | omitted patterns=0 | diagnostic write failures=0
 
                 Pattern %s
