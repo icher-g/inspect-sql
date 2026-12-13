@@ -1,6 +1,15 @@
 package io.github.icherg.inspectsql.core.report;
 
-/** Renders a query report in one output format. */
+import java.io.IOException;
+import java.io.OutputStream;
+
+/**
+ * Writes a report in one output format.
+ */
 public interface InspectWriter {
-    String write(QueryReport report);
+    /**
+     * Writes one UTF-8 document containing the supplied source reports.
+     * The caller owns the output stream.
+     */
+    void write(OutputStream output, QueryReport... reports) throws IOException;
 }

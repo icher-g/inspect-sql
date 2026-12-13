@@ -1,24 +1,14 @@
 package io.github.icherg.inspectsql.simulator;
 
-import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
-import io.github.icherg.inspectsql.core.analysis.Renderers;
-import io.github.icherg.inspectsql.core.report.HtmlInspectWriter;
-import io.github.icherg.inspectsql.core.report.QueryReport;
-import io.github.icherg.inspectsql.jdbc.InspectSqlDriver;
-import io.sqm.core.dialect.SqlDialectId;
-import io.sqm.render.ansi.spi.AnsiDialect;
-import io.sqm.render.postgresql.spi.PostgresDialect;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
+import io.github.icherg.inspectsql.core.configuration.Configuration.Destination;
+import io.github.icherg.inspectsql.core.configuration.Configuration.Format;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
-import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -26,26 +16,36 @@ import java.util.stream.IntStream;
  * Runs a small read-only workload through the application's configured JDBC URL.
  */
 public final class WorkloadSimulator {
-    private static final QueryRenderer RENDERER = new QueryRenderer(new Renderers(Map.of(
-        SqlDialectId.ANSI, AnsiDialect::new,
-        SqlDialectId.POSTGRESQL, PostgresDialect::new)));
-
     private WorkloadSimulator() {
     }
 
-    public static void main(String[] args) throws SQLException, IOException {
-        var format = ReportFormat.valueOf(System.getProperty("simulator.report.format", "html").toUpperCase(Locale.ROOT));
+    public static void main(String[] args) throws SQLException {
+        configureReport();
         var url = System.getProperty("simulator.jdbc.url", "jdbc:inspectsql:h2:mem:inspectsql_simulator");
         var user = System.getProperty("simulator.jdbc.user", "sa");
         var password = System.getenv().getOrDefault("SIMULATOR_JDBC_PASSWORD", "");
 
         try (var connection = DriverManager.getConnection(url, user, password)) {
-            readValues(connection);
-            readJoinedValues(connection);
-            readSchemaTables(connection);
+            for (int i = 0; i < 10; i++) {
+                readValues(connection);
+                readJoinedValues(connection);
+                readSchemaTables(connection);
+            }
             explainQuery(connection);
         }
-        writeReport(url, format);
+    }
+
+    private static void configureReport() {
+        if (Configuration.fromSystemProperties().hasReportOverrides()) {
+            return;
+        }
+        // Preserve the simulator's default example and its existing launch options.
+        var format = System.getProperty("simulator.report.format", Format.HTML.name()).toLowerCase(Locale.ROOT);
+        System.setProperty(Configuration.REPORT_FORMAT_PROPERTY, format);
+        if (Format.HTML.name().equalsIgnoreCase(format) || Format.JSON.name().equalsIgnoreCase(format)) {
+            System.setProperty(Configuration.REPORT_DESTINATION_PROPERTY, Destination.FILE.name());
+            System.setProperty(Configuration.REPORT_FILE_PROPERTY, System.getProperty("simulator.report.file", "inspectsql." + format));
+        }
     }
 
     private static void readJoinedValues(Connection connection) throws SQLException {
@@ -116,29 +116,4 @@ public final class WorkloadSimulator {
         }
     }
 
-    private static void writeReport(String url, ReportFormat format) throws SQLException, IOException {
-        if (DriverManager.getDriver(url) instanceof InspectSqlDriver driver) {
-            // InspectSQL URLs put the native subprotocol in the third component.
-            var sourceId = url.split(":", 4)[2];
-            if (!driver.awaitProcessed(sourceId, Duration.ofSeconds(5))) {
-                System.err.println("InspectSQL could not finish processing the workload before the report.");
-            }
-            switch (format) {
-                case TEXT -> driver.snapshot(sourceId).ifPresent(snapshot -> {
-                    System.out.println();
-                    System.out.print(QueryReport.from(snapshot, RENDERER).text());
-                });
-                case HTML -> {
-                    var reports = driver.snapshots().stream().map(snapshot -> QueryReport.from(snapshot, RENDERER)).toList();
-                    if (!reports.isEmpty()) {
-                        var destination = Path.of(System.getProperty("simulator.report.file", "inspectsql.html"));
-                        Files.writeString(destination, new HtmlInspectWriter().writeSources(reports));
-                        System.out.println("InspectSQL report written to " + destination.toAbsolutePath());
-                    }
-                }
-            }
-        }
-    }
-
-    private enum ReportFormat {TEXT, HTML}
 }

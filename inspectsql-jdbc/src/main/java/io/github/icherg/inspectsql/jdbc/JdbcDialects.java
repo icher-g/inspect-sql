@@ -4,6 +4,8 @@ import io.github.icherg.inspectsql.core.analysis.DialectProfile;
 import io.github.icherg.inspectsql.core.analysis.Parsers;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalyzer;
 import io.github.icherg.inspectsql.core.analysis.QueryInspector;
+import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
+import io.github.icherg.inspectsql.core.analysis.Renderers;
 import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.core.dialect.SqlDialectVersion;
 import io.sqm.parser.ansi.AnsiSpecs;
@@ -12,6 +14,11 @@ import io.sqm.parser.oracle.spi.OracleSpecs;
 import io.sqm.parser.postgresql.spi.PostgresSpecs;
 import io.sqm.parser.spi.Specs;
 import io.sqm.parser.sqlserver.spi.SqlServerSpecs;
+import io.sqm.render.ansi.spi.AnsiDialect;
+import io.sqm.render.mysql.spi.MySqlDialect;
+import io.sqm.render.oracle.spi.OracleDialect;
+import io.sqm.render.postgresql.spi.PostgresDialect;
+import io.sqm.render.sqlserver.spi.SqlServerDialect;
 
 import java.util.HashMap;
 import java.util.List;
@@ -23,6 +30,13 @@ import java.util.function.Supplier;
  * Resolves JDBC subprotocols to the SQM profiles available to the driver.
  */
 final class JdbcDialects {
+    static final QueryRenderer RENDERER = new QueryRenderer(new Renderers(Map.of(
+        SqlDialectId.ANSI, AnsiDialect::new,
+        SqlDialectId.MYSQL, MySqlDialect::new,
+        SqlDialectId.ORACLE, OracleDialect::new,
+        SqlDialectId.POSTGRESQL, PostgresDialect::new,
+        SqlDialectId.SQLSERVER, SqlServerDialect::new)));
+
     private static final Map<SqlDialectId, ParserProfile> PROFILES = Map.of(
         SqlDialectId.ANSI, new ParserProfile(SqlDialectVersion.of(2016), AnsiSpecs::new),
         SqlDialectId.MYSQL, new ParserProfile(SqlDialectVersion.of(8, 0, 14), MySqlSpecs::new),

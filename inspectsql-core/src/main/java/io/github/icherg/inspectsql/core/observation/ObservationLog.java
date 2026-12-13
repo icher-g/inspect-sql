@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.regex.Pattern;
 
@@ -25,25 +26,21 @@ public final class ObservationLog {
     private static final Code[] CODES = Code.values();
     private static final long FLUSH_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
 
-    private final UUID runtimeId = UUID.randomUUID();
+    private final UUID runtimeId;
     private final String sourceId;
     private final Path path;
     private final AtomicLongArray pending = new AtomicLongArray(CODES.length);
+    private final AtomicReference<String> reportConfigurationError = new AtomicReference<>();
     private final AtomicLong writeFailures = new AtomicLong();
     private final Thread writer;
     private volatile boolean closed;
 
     /**
-     * Creates a batched log for a monitor to use and close. A null path selects the default file.
+     * Associates source or runtime diagnostics with an existing runtime ID.
+     * A null path selects the default file for the source or runtime.
      */
-    public ObservationLog(Path path) {
-        this(null, path);
-    }
-
-    /**
-     * Creates a batched log whose default path and entries identify the source.
-     */
-    public ObservationLog(String sourceId, Path path) {
+    public ObservationLog(UUID runtimeId, String sourceId, Path path) {
+        this.runtimeId = runtimeId;
         this.sourceId = logSource(sourceId);
         this.path = logPath(this.sourceId, path);
         Thread started;
@@ -62,7 +59,7 @@ public final class ObservationLog {
     public static void recordStartupFailure(String sourceId, Path path) {
         try {
             var source = logSource(sourceId);
-            var line = appendDiagnostic(new StringBuilder(), UUID.randomUUID(), source, Code.INSTRUMENTATION_FAILED, 1);
+            var line = appendDiagnostic(new StringBuilder(), UUID.randomUUID(), source, Code.INSTRUMENTATION_FAILED, 1).append('\n');
             append(logPath(source, path), line);
         } catch (IOException | RuntimeException ignored) {
             // A diagnostic write must not prevent the JDBC driver from loading.
@@ -91,7 +88,7 @@ public final class ObservationLog {
         if (sourceId != null) {
             batch.append(" source=").append(sourceId);
         }
-        return batch.append(" count=").append(count).append('\n');
+        return batch.append(" count=").append(count);
     }
 
     private static synchronized void append(Path path, CharSequence text) throws IOException {
@@ -113,6 +110,40 @@ public final class ObservationLog {
         record(Code.INVALID_INSPECTOR_CONFIGURATION);
     }
 
+    public void recordEventConfigurationFailure() {
+        record(Code.INVALID_EVENT_CONFIGURATION);
+    }
+
+    public void recordConfigurationReadFailure() {
+        record(Code.CONFIGURATION_READ_FAILED);
+    }
+
+    public void recordInvalidDiagnosticsFile() {
+        record(Code.INVALID_DIAGNOSTICS_FILE);
+    }
+
+    public void recordReportConfigurationFailure() {
+        record(Code.INVALID_REPORT_CONFIGURATION);
+    }
+
+    /**
+     * Records the fixed validation message for a rejected reporting setting.
+     * The message contains the setting name and requirement without the supplied value.
+     */
+    public void recordReportConfigurationFailure(String message) {
+        if (!closed) {
+            reportConfigurationError.set(message);
+        }
+    }
+
+    public void recordReportFailure() {
+        record(Code.REPORT_FAILED);
+    }
+
+    public void recordReportTimeout() {
+        record(Code.REPORT_SHUTDOWN_TIMEOUT);
+    }
+
     void record(Code code) {
         record(code, 1);
     }
@@ -127,7 +158,7 @@ public final class ObservationLog {
         return writeFailures.get();
     }
 
-    void close(Duration timeout) {
+    public void close(Duration timeout) {
         closed = true;
         if (writer == null) {
             return;
@@ -150,6 +181,11 @@ public final class ObservationLog {
 
     private void flush() {
         StringBuilder batch = null;
+        var configurationError = reportConfigurationError.getAndSet(null);
+        if (configurationError != null) {
+            batch = appendDiagnostic(new StringBuilder(), runtimeId, sourceId, Code.INVALID_REPORT_CONFIGURATION, 1)
+                .append(" message=\"").append(configurationError).append('"').append('\n');
+        }
         for (var code : CODES) {
             long count = pending.getAndSet(code.ordinal(), 0);
             if (count == 0) {
@@ -158,7 +194,7 @@ public final class ObservationLog {
             if (batch == null) {
                 batch = new StringBuilder();
             }
-            appendDiagnostic(batch, runtimeId, sourceId, code, count);
+            appendDiagnostic(batch, runtimeId, sourceId, code, count).append('\n');
         }
         if (batch != null) {
             try {
@@ -171,11 +207,14 @@ public final class ObservationLog {
 
     enum Code {
         INVALID_CONFIGURATION("ERROR"),
+        CONFIGURATION_READ_FAILED("WARN"),
+        INVALID_DIAGNOSTICS_FILE("WARN"),
         INVALID_INSPECTOR_CONFIGURATION("WARN"),
+        INVALID_EVENT_CONFIGURATION("WARN"),
+        INVALID_REPORT_CONFIGURATION("WARN"),
+        REPORT_FAILED("ERROR"),
+        REPORT_SHUTDOWN_TIMEOUT("WARN"),
         INVALID_DURATION("WARN"),
-        INVALID_WAIT("WARN"),
-        WAIT_TIMED_OUT("WARN"),
-        WAIT_INTERRUPTED("WARN"),
         QUEUE_FULL("WARN"),
         CATALOG_FULL("WARN"),
         NO_SQL("WARN"),

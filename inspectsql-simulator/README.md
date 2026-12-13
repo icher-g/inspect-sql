@@ -14,7 +14,7 @@ java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.ja
 
 The application prints the values `7`, `9`, and `11`, the expected JDBC error,
 four joined rows for each join spelling, the number of information schema tables,
-and confirmation that the database returned a plan. The simulator writes
+and confirmation that the database returned a plan. On graceful shutdown the driver writes
 `inspectsql.html` in the working directory. Look for a prepared-query pattern
 with three successes and one failure, a joined pattern with two successes, and
 the read of `INFORMATION_SCHEMA.TABLES` in the relation inventory.
@@ -25,7 +25,7 @@ execution under the default rule settings.
 To print the text report to standard output, select text:
 
 ```shell
-java "-Dsimulator.report.format=text" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+java "-Dinspectsql.report.format=text" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
 ```
 
 Open `inspectsql.html` from the working directory in a browser. Search by full
@@ -35,8 +35,15 @@ combined reports, use the source selector to restrict both views to one observed
 JDBC source. The relation inventory attributes each pattern's full JDBC call
 time once to every relation it references and counts links hidden by the
 display limit.
-The file works offline. Set `-Dsimulator.report.file=<path>` to choose a
-different output file. Running the simulator again replaces the file.
+The file works offline. The pattern with a failed conversion shows the failure
+under **Recent notable events**. The simulator defaults to an HTML file when no
+driver reporting options are supplied. To select a custom HTML path or export JSON,
+set the driver's format, file destination, and path. Running the simulator again
+atomically replaces the file.
+
+```shell
+java "-Dinspectsql.report.format=json" "-Dinspectsql.report.destination=file" "-Dinspectsql.report.file=inspectsql.json" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+```
 
 SQM 0.5.1 reports `EXPLAIN` as `WARN UNSUPPORTED_SQL` in
 `inspectsql-h2-diagnostics.log` in the working directory. Set

@@ -1,8 +1,9 @@
 package io.github.icherg.inspectsql.core.analysis;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * One finding with a stable code and structured evidence suitable for reports.
@@ -11,7 +12,7 @@ public record InspectionResult(
     String code,
     Map<String, ?> evidence,
     Severity severity,
-    Optional<Location> location,
+    @Nullable Location location,
     String explanation,
     String suggestedInvestigation
 ) {
@@ -21,7 +22,6 @@ public record InspectionResult(
         }
         evidence = Map.copyOf(evidence);
         Objects.requireNonNull(severity, "severity");
-        Objects.requireNonNull(location, "location");
         Objects.requireNonNull(explanation, "explanation");
         Objects.requireNonNull(suggestedInvestigation, "suggestedInvestigation");
         for (var value : evidence.values()) {
@@ -30,14 +30,6 @@ public record InspectionResult(
                 throw new IllegalArgumentException("Inspection evidence requires strings, booleans, or finite numbers");
             }
         }
-    }
-
-    public InspectionResult(String code, Map<String, ?> evidence) {
-        this(code, evidence, Severity.INFO, Optional.empty(), "", "");
-    }
-
-    public InspectionResult(String code) {
-        this(code, Map.of());
     }
 
     public enum Severity {

@@ -1,15 +1,14 @@
 package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
-import io.github.icherg.inspectsql.core.analysis.StructuralQueryInspector;
+import io.github.icherg.inspectsql.core.analysis.QueryInspectors;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 import io.sqm.core.dialect.SqlDialectId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.NullAndEmptySource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,7 +17,6 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -41,10 +39,7 @@ class InspectSqlDriverTest {
                 assertEquals(53, queryResult(connection, "SELECT CAST(51 AS INTEGER) + CAST(2 AS INTEGER)"));
             }
 
-            var monitor = driver.currentMonitor("h2");
-            assertNotNull(monitor);
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
-            var snapshot = monitor.snapshot();
+            var snapshot = awaitSnapshots(driver, 3).getFirst();
             assertEquals(new QuerySnapshot.Delivery(3, 3, 0, 0), snapshot.delivery());
             assertEquals(1, snapshot.catalog().size());
             var pattern = snapshot.catalog().values().iterator().next();
@@ -74,67 +69,28 @@ class InspectSqlDriverTest {
         assertEquals(SqlDialectId.of(expectedDialect), available.pattern().dialect());
     }
 
-    @ParameterizedTest
-    @NullAndEmptySource
-    @ValueSource(strings = {"inspectsql.structure,inspectsql.structure"})
-    void jdbcSnapshotUsesConfiguredBuiltInRules(String selection, @TempDir Path directory) throws Exception {
-        var driver = new InspectSqlDriver();
-        var diagnostics = directory.resolve("rules.log");
-        var priorLog = System.setProperty("inspectsql.diagnostics.file", diagnostics.toString());
-        var priorWildcard = System.setProperty("inspectsql.inspectors.inspectsql.structure.wildcardProjection", "false");
-        var priorRowMultiplication = System.setProperty(
-            "inspectsql.inspectors.inspectsql.structure.rowMultiplication", "invalid_private_value");
-        var priorThreshold = System.setProperty("inspectsql.inspectors.inspectsql.structure.inListThreshold", "1");
-        var priorSelection = System.getProperty("inspectsql.inspectors");
-        boolean enabled = !"".equals(selection);
-        try {
-            restoreProperty("inspectsql.inspectors", selection);
-            try (var connection = driver.connect("jdbc:inspectsql:h2:mem:inspectsql_rules", null);
-                 var statement = connection.createStatement()) {
-                statement.executeUpdate("CREATE TABLE orders (id INT)");
-                try (var rows = statement.executeQuery("""
-                    SELECT a.* FROM orders a CROSS JOIN orders b WHERE a.id IN (1, 2)
-                    """)) {
-                    assertFalse(rows.next());
-                }
-            }
-            assertTrue(driver.awaitProcessed("H2", Duration.ofSeconds(5)));
-            var snapshot = driver.snapshot("H2").orElseThrow();
-            assertEquals("h2", snapshot.sourceId().orElseThrow());
-            var findings = snapshot.statistics().values().iterator().next().inspections();
-            if (enabled) {
-                assertEquals(List.of("ROW_MULTIPLICATION", "LARGE_IN_LIST"),
-                    findings.stream().map(finding -> finding.inspection().result().code()).toList());
-                assertEquals(Map.of("entries", 2, "threshold", 1, "negated", false),
-                    findings.getLast().inspection().result().evidence());
-            } else {
-                assertTrue(findings.isEmpty());
-            }
-        } finally {
-            var monitor = driver.currentMonitor("h2");
-            if (monitor != null) {
-                monitor.close();
-            }
-            restoreProperty("inspectsql.inspectors", priorSelection);
-            restoreProperty("inspectsql.inspectors.inspectsql.structure.inListThreshold", priorThreshold);
-            restoreProperty("inspectsql.inspectors.inspectsql.structure.rowMultiplication", priorRowMultiplication);
-            restoreProperty("inspectsql.inspectors.inspectsql.structure.wildcardProjection", priorWildcard);
-            restoreProperty("inspectsql.diagnostics.file", priorLog);
-        }
-        var contents = Files.readString(diagnostics);
-        assertEquals(enabled, contents.contains("WARN INVALID_INSPECTOR_CONFIGURATION"), contents);
-        assertFalse(contents.contains("invalid_private_value"), contents);
-    }
-
     @Test
     void sqlServerCrossApplyDoesNotTriggerTheRowMultiplicationRule() {
-        var analyzer = JdbcDialects.analyzerFor("sqlserver", List.of(new StructuralQueryInspector()));
+        var analyzer = JdbcDialects.analyzerFor("sqlserver",
+            QueryInspectors.configured(Configuration.defaults(), () -> fail("Invalid inspector configuration")));
         var apply = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(
             "SELECT a.id FROM orders a CROSS APPLY (SELECT b.id FROM customers b) x"));
         assertTrue(apply.inspections().isEmpty());
         var join = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(
             "SELECT a.id FROM orders a CROSS JOIN customers b"));
         assertEquals(List.of("ROW_MULTIPLICATION"), join.inspections().stream().map(item -> item.result().code()).toList());
+    }
+
+    static List<QuerySnapshot> awaitSnapshots(InspectSqlDriver driver, long processed) throws InterruptedException {
+        long start = System.nanoTime();
+        do {
+            var snapshots = driver.snapshots();
+            if (snapshots.stream().mapToLong(snapshot -> snapshot.delivery().processed()).sum() >= processed) {
+                return snapshots;
+            }
+            Thread.sleep(10);
+        } while (System.nanoTime() - start < Duration.ofSeconds(5).toNanos());
+        throw new AssertionError("JDBC observations did not reach the snapshot");
     }
 
     private static int queryResult(Connection connection, String sql, int... parameters) throws SQLException {

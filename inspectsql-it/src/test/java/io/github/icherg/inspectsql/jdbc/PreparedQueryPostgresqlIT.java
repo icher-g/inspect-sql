@@ -5,6 +5,7 @@ import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
 import io.github.icherg.inspectsql.core.analysis.Renderers;
 import io.github.icherg.inspectsql.core.analysis.StructureCollector;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
@@ -30,6 +31,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -51,8 +53,8 @@ class PreparedQueryPostgresqlIT {
         properties.setProperty("password", POSTGRES.getPassword());
         var driver = assertInstanceOf(InspectSqlDriver.class, DriverManager.getDriver(observedUrl));
         var previousLog = System.clearProperty(DIAGNOSTIC_PROPERTY);
-        QueryMonitor postgresMonitor;
-        QueryMonitor h2Monitor;
+        QuerySnapshot postgresSnapshot;
+        QuerySnapshot h2Snapshot;
         try {
             assertFalse(driver.acceptsURL(nativeUrl));
 
@@ -79,18 +81,20 @@ class PreparedQueryPostgresqlIT {
                 explain(connection);
             }
 
-            postgresMonitor = driver.currentMonitor("postgresql");
-            h2Monitor = driver.currentMonitor("h2");
-            assertNotNull(postgresMonitor);
-            assertNotNull(h2Monitor);
-            assertNotSame(postgresMonitor, h2Monitor);
-            assertTrue(postgresMonitor.awaitProcessed(Duration.ofSeconds(5)));
-            assertTrue(h2Monitor.awaitProcessed(Duration.ofSeconds(5)));
-            var snapshot = postgresMonitor.snapshot();
-            assertEquals(new QuerySnapshot.Delivery(5, 5, 0, 0), snapshot.delivery());
-            assertEquals(1, snapshot.catalog().size());
-            assertEquals(1, snapshot.statistics().size());
-            var pattern = snapshot.catalog().values().iterator().next();
+            var snapshots = assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                var current = driver.snapshots();
+                while (current.stream().mapToLong(source -> source.delivery().processed()).sum() < 7) {
+                    Thread.sleep(10);
+                    current = driver.snapshots();
+                }
+                return current;
+            });
+            assertEquals(2, snapshots.size());
+            postgresSnapshot = snapshots.stream().filter(source -> "postgresql".equals(source.sourceId())).findFirst().orElseThrow();
+            assertEquals(new QuerySnapshot.Delivery(5, 5, 0, 0), postgresSnapshot.delivery());
+            assertEquals(1, postgresSnapshot.catalog().size());
+            assertEquals(1, postgresSnapshot.statistics().size());
+            var pattern = postgresSnapshot.catalog().values().iterator().next();
             var renderer = new QueryRenderer(new Renderers(Map.of(dialect, PostgresDialect::new)));
             var normalizedSql = renderer.render(pattern).orElseThrow();
             assertTrue(normalizedSql.contains("?"), normalizedSql);
@@ -98,13 +102,13 @@ class PreparedQueryPostgresqlIT {
             var structure = new StructureCollector(List.of(new CounterCollector("casts", CastExpr.class::isInstance)));
             assertEquals(Map.of("casts", 1L), structure.collect(pattern.statement()));
 
-            var stats = snapshot.statistics().get(pattern.id());
+            var stats = postgresSnapshot.statistics().get(pattern.id());
             assertEquals(4, stats.executions());
             assertEquals(1, stats.failures());
             assertTrue(stats.totalNanos() > 0);
-            assertEquals(1, snapshot.unavailable().get(QueryAnalysis.Reason.UNSUPPORTED_SQL).executions());
+            assertEquals(1, postgresSnapshot.unavailable().get(QueryAnalysis.Reason.UNSUPPORTED_SQL).executions());
 
-            var h2Snapshot = h2Monitor.snapshot();
+            h2Snapshot = snapshots.stream().filter(source -> "h2".equals(source.sourceId())).findFirst().orElseThrow();
             assertEquals(new QuerySnapshot.Delivery(2, 2, 0, 0), h2Snapshot.delivery());
             assertEquals(1, h2Snapshot.catalog().size());
             assertEquals(SqlDialectId.ANSI, h2Snapshot.catalog().values().iterator().next().dialect());
@@ -118,13 +122,12 @@ class PreparedQueryPostgresqlIT {
                 }
             }
         }
-        assertFalse(postgresMonitor.canObserve());
-        assertFalse(h2Monitor.canObserve());
+        assertTrue(driver.snapshots().isEmpty());
         var postgresLog = Files.readString(Path.of("inspectsql-postgresql-diagnostics.log"));
         var h2Log = Files.readString(Path.of("inspectsql-h2-diagnostics.log"));
-        assertTrue(postgresLog.contains("WARN UNSUPPORTED_SQL runtime=" + postgresMonitor.snapshot().runtimeId()
+        assertTrue(postgresLog.contains("WARN UNSUPPORTED_SQL runtime=" + postgresSnapshot.runtimeId()
             + " source=postgresql count=1"), postgresLog);
-        assertTrue(h2Log.contains("WARN UNSUPPORTED_SQL runtime=" + h2Monitor.snapshot().runtimeId()
+        assertTrue(h2Log.contains("WARN UNSUPPORTED_SQL runtime=" + h2Snapshot.runtimeId()
             + " source=h2 count=1"), h2Log);
     }
 
@@ -137,7 +140,8 @@ class PreparedQueryPostgresqlIT {
         properties.setProperty("password", POSTGRES.getPassword());
         // Use individual Simple Query messages so an earlier entry can commit before a later entry fails.
         properties.setProperty("preferQueryMode", "simple");
-        try (var monitor = new QueryMonitor(new ObservationLog(Path.of("jdbc-observation-it.log")), analyzer);
+        try (var monitor = QueryMonitor.withEvents(new ObservationLog(UUID.randomUUID(), null, Path.of("jdbc-observation-it.log")),
+                analyzer, Configuration.defaults().getEventLimits());
              var connection = ObservedConnection.wrap(DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties),
                  monitor);
              var statement = connection.createStatement()) {
@@ -197,17 +201,18 @@ class PreparedQueryPostgresqlIT {
             assertFalse(statement.getMoreResults());
             assertEquals(-1, statement.getUpdateCount());
 
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            monitor.closeWithin(Duration.ofSeconds(5));
             var snapshot = monitor.snapshot();
             assertEquals(new QuerySnapshot.Delivery(9, 9, 0, 0), snapshot.delivery());
             var pattern = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(insert)).pattern();
             var inserts = snapshot.statistics().get(pattern.id());
             assertEquals(4, inserts.executions());
             assertEquals(2, inserts.failures());
-            assertEquals(1, inserts.batchExecutions());
-            assertEquals(2, inserts.batchEntries());
             assertEquals(new UpdateCounts(3, 3, 0, 1), inserts.updateCounts());
-            var preparedOutcome = inserts.batchOutcome().orElseThrow();
+            var preparedOutcome = inserts.batchOutcome();
+            assertNotNull(preparedOutcome);
+            assertEquals(1, preparedOutcome.invocations().count());
+            assertEquals(2, preparedOutcome.entries());
             assertEquals(1, preparedOutcome.invocations().failures());
             assertEquals(new UpdateCounts(1, 1, 0, 1), preparedOutcome.updateCounts());
             assertEquals(0, preparedOutcome.unreportedEntries());
@@ -218,10 +223,11 @@ class PreparedQueryPostgresqlIT {
             var plain = snapshot.unavailable().get(QueryAnalysis.Reason.NO_SQL);
             assertEquals(1, plain.executions());
             assertEquals(1, plain.failures());
-            assertEquals(1, plain.batchExecutions());
-            assertEquals(2, plain.batchEntries());
             assertEquals(new UpdateCounts(1, 1, 0, 1), plain.updateCounts());
-            var plainOutcome = plain.batchOutcome().orElseThrow();
+            var plainOutcome = plain.batchOutcome();
+            assertNotNull(plainOutcome);
+            assertEquals(1, plainOutcome.invocations().count());
+            assertEquals(2, plainOutcome.entries());
             assertEquals(plain.updateCounts(), plainOutcome.updateCounts());
             assertEquals(0, plainOutcome.unreportedEntries());
             assertTrue(plainOutcome.invocations().totalNanos() > 0);
@@ -244,7 +250,8 @@ class PreparedQueryPostgresqlIT {
         properties.setProperty("user", POSTGRES.getUsername());
         properties.setProperty("password", POSTGRES.getPassword());
         properties.setProperty("reWriteBatchedInserts", "true");
-        try (var monitor = new QueryMonitor(new ObservationLog(Path.of("jdbc-batch-rewrite-it.log")), analyzer);
+        try (var monitor = QueryMonitor.withEvents(new ObservationLog(UUID.randomUUID(), null, Path.of("jdbc-batch-rewrite-it.log")),
+                analyzer, Configuration.defaults().getEventLimits());
              var connection = ObservedConnection.wrap(DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties),
                  monitor);
              var statement = connection.createStatement();
@@ -264,13 +271,14 @@ class PreparedQueryPostgresqlIT {
             prepared.addBatch();
             assertArrayEquals(new long[]{1}, prepared.executeLargeBatch());
 
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            monitor.closeWithin(Duration.ofSeconds(5));
             var pattern = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze(insert)).pattern();
             var stats = monitor.snapshot().statistics().get(pattern.id());
             assertEquals(2, stats.executions());
-            assertEquals(2, stats.batchExecutions());
-            assertEquals(3, stats.batchEntries());
-            var outcome = stats.batchOutcome().orElseThrow();
+            var outcome = stats.batchOutcome();
+            assertNotNull(outcome);
+            assertEquals(2, outcome.invocations().count());
+            assertEquals(3, outcome.entries());
             assertEquals(0, outcome.unreportedEntries());
             assertEquals(new UpdateCounts(1, 1, 2, 0), outcome.updateCounts());
             assertEquals(0, stats.invocations().failures());

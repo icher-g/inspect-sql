@@ -1,13 +1,12 @@
 package io.github.icherg.inspectsql.core.analysis;
 
-import io.github.icherg.inspectsql.core.configuration.InspectSqlConfiguration;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.sqm.core.*;
 import io.sqm.core.walk.RecursiveNodeVisitor;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 import static io.github.icherg.inspectsql.core.analysis.InspectionResult.Location.Kind.*;
 import static io.github.icherg.inspectsql.core.analysis.InspectionResult.Severity.INFO;
@@ -17,58 +16,18 @@ import static io.github.icherg.inspectsql.core.analysis.InspectionResult.Severit
  * Configurable inspector for wildcard projections, row multiplication, and large IN lists.
  */
 public final class StructuralQueryInspector implements QueryInspector {
-    public static final String ID = "inspectsql.structure";
+    public static final String ID = Configuration.STRUCTURAL_INSPECTOR_ID;
 
-    private static final String CONFIGURATION_PREFIX = "inspectsql.inspectors." + ID + ".";
-    private static final String IN_LIST_THRESHOLD = CONFIGURATION_PREFIX + "inListThreshold";
+    private final boolean wildcardProjection;
+    private final boolean rowMultiplication;
+    private final boolean largeInList;
+    private final int inListThreshold;
 
-    private final Settings settings;
-
-    public StructuralQueryInspector() {
-        this(InspectSqlConfiguration.of(Map.of()));
-    }
-
-    public StructuralQueryInspector(InspectSqlConfiguration configuration) {
-        this(configuration, () -> {
-        });
-    }
-
-    StructuralQueryInspector(InspectSqlConfiguration configuration, Runnable onInvalidConfiguration) {
-        settings = new Settings(
-            flag(configuration, "wildcardProjection", onInvalidConfiguration),
-            flag(configuration, "rowMultiplication", onInvalidConfiguration),
-            flag(configuration, "largeInList", onInvalidConfiguration),
-            threshold(configuration, onInvalidConfiguration));
-    }
-
-    private static boolean flag(InspectSqlConfiguration configuration, String name, Runnable onInvalidConfiguration) {
-        var setting = configuration.find(CONFIGURATION_PREFIX + name);
-        if (setting.isPresent()) {
-            var value = setting.get().strip();
-            if ("false".equalsIgnoreCase(value)) {
-                return false;
-            }
-            if (!"true".equalsIgnoreCase(value)) {
-                onInvalidConfiguration.run();
-            }
-        }
-        return true;
-    }
-
-    private static int threshold(InspectSqlConfiguration configuration, Runnable onInvalidConfiguration) {
-        var setting = configuration.find(IN_LIST_THRESHOLD);
-        if (setting.isPresent()) {
-            try {
-                int value = Integer.parseInt(setting.get().strip());
-                if (value >= 0) {
-                    return value;
-                }
-            } catch (NumberFormatException e) {
-                // Report the invalid setting below.
-            }
-            onInvalidConfiguration.run();
-        }
-        return 100;
+    StructuralQueryInspector(Configuration configuration, Runnable onInvalidConfiguration) {
+        wildcardProjection = configuration.isWildcardProjectionEnabled(onInvalidConfiguration);
+        rowMultiplication = configuration.isRowMultiplicationEnabled(onInvalidConfiguration);
+        largeInList = configuration.isLargeInListEnabled(onInvalidConfiguration);
+        inListThreshold = configuration.getInListThreshold(onInvalidConfiguration);
     }
 
     @Override
@@ -78,7 +37,7 @@ public final class StructuralQueryInspector implements QueryInspector {
 
     @Override
     public List<InspectionResult> inspect(Statement statement) {
-        if (!settings.wildcardProjection() && !settings.rowMultiplication() && !settings.largeInList()) {
+        if (!wildcardProjection && !rowMultiplication && !largeInList) {
             return List.of();
         }
         var findings = new ArrayList<InspectionResult>();
@@ -94,7 +53,7 @@ public final class StructuralQueryInspector implements QueryInspector {
                     case ResultItem item -> inspectProjection(item, projectionIndex++);
                     case Join join -> {
                         int index = joinIndex++;
-                        if (settings.rowMultiplication() && join instanceof CrossJoin && !(join.right() instanceof Lateral)) {
+                        if (rowMultiplication && join instanceof CrossJoin && !(join.right() instanceof Lateral)) {
                             add(Rule.ROW_MULTIPLICATION, index, Map.of("hasJoinPredicate", false));
                         }
                     }
@@ -105,12 +64,11 @@ public final class StructuralQueryInspector implements QueryInspector {
                             case RowListExpr rows -> rows.rows().size();
                             default -> 0;
                         };
-                        if (settings.largeInList() && entries > settings.inListThreshold()) {
-                            add(Rule.LARGE_IN_LIST, index, Map.of(
-                                "entries", entries, "threshold", settings.inListThreshold(), "negated", predicate.negated()));
+                        if (largeInList && entries > inListThreshold) {
+                            add(Rule.LARGE_IN_LIST, index, Map.of("entries", entries, "threshold", inListThreshold, "negated", predicate.negated()));
                         }
                     }
-                    case Hint hint -> {
+                    case Hint ignored -> {
                         return null;
                     }
                     case null, default -> {
@@ -120,15 +78,15 @@ public final class StructuralQueryInspector implements QueryInspector {
             }
 
             private void inspectProjection(Node item, int index) {
-                if (!settings.wildcardProjection()) {
+                if (!wildcardProjection) {
                     return;
                 }
                 switch (item) {
-                    case StarSelectItem star -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", false));
-                    case StarResultItem star -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", false));
-                    case QualifiedStarSelectItem star -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", true));
-                    case QualifiedStarResultItem star -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", true));
-                    case OutputStarResultItem star -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", true));
+                    case StarSelectItem ignored -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", false));
+                    case StarResultItem ignored -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", false));
+                    case QualifiedStarSelectItem ignored -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", true));
+                    case QualifiedStarResultItem ignored -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", true));
+                    case OutputStarResultItem ignored -> add(Rule.WILDCARD_PROJECTION, index, Map.of("qualified", true));
                     default -> {
                     }
                 }
@@ -136,7 +94,7 @@ public final class StructuralQueryInspector implements QueryInspector {
 
             private void add(Rule rule, int index, Map<String, ?> evidence) {
                 findings.add(new InspectionResult(rule.name(), evidence, rule.severity,
-                    Optional.of(new InspectionResult.Location(rule.location, index)), rule.explanation, rule.investigation));
+                    new InspectionResult.Location(rule.location, index), rule.explanation, rule.investigation));
             }
 
             @Override
@@ -148,12 +106,9 @@ public final class StructuralQueryInspector implements QueryInspector {
     }
 
     private enum Rule {
-        WILDCARD_PROJECTION(INFO, PROJECTION, "The projection requests every column in its scope.",
-            "Check which columns the application uses and whether an explicit projection would suffice."),
-        ROW_MULTIPLICATION(WARNING, JOIN, "The join can form a Cartesian product before filters are applied.",
-            "Check which filters constrain the row combinations and whether the expected row count is intentional."),
-        LARGE_IN_LIST(WARNING, IN_PREDICATE, "The explicit list exceeds the configured number of entries.",
-            "Check typical list sizes and compare plans for a table-based lookup if this query is costly.");
+        WILDCARD_PROJECTION(INFO, PROJECTION, "The projection requests every column in its scope.", "Check which columns the application uses and whether an explicit projection would suffice."),
+        ROW_MULTIPLICATION(WARNING, JOIN, "The join can form a Cartesian product before filters are applied.", "Check which filters constrain the row combinations and whether the expected row count is intentional."),
+        LARGE_IN_LIST(WARNING, IN_PREDICATE, "The explicit list exceeds the configured number of entries.", "Check typical list sizes and compare plans for a table-based lookup if this query is costly.");
 
         private final InspectionResult.Severity severity;
         private final InspectionResult.Location.Kind location;
@@ -169,6 +124,4 @@ public final class StructuralQueryInspector implements QueryInspector {
         }
     }
 
-    private record Settings(boolean wildcardProjection, boolean rowMultiplication, boolean largeInList, int inListThreshold) {
-    }
 }
