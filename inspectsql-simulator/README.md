@@ -1,9 +1,7 @@
 # InspectSQL simulator
 
-The simulator runs a small application workload using ordinary JDBC calls.
-It repeats a prepared query, handles an expected database error, compares two
-equivalent joins, counts information schema tables through a CTE, and asks the database for an execution plan. The default URL
-enables InspectSQL and uses an in-memory H2 database.
+The simulator continuously replays a SQL workload through an InspectSQL JDBC
+URL. It uses an in-memory H2 database by default and needs no database setup.
 
 From the repository root, build and run the simulator:
 
@@ -12,21 +10,40 @@ mvn -pl inspectsql-simulator -am package
 java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
 ```
 
-The application prints the values `7`, `9`, and `11`, the expected JDBC error,
-four joined rows for each join spelling, the number of information schema tables,
-and confirmation that the database returned a plan. On graceful shutdown the driver writes
-`inspectsql.html` in the working directory. Look for a prepared-query pattern
-with three successes and one failure, a joined pattern with two successes, and
-the read of `INFORMATION_SCHEMA.TABLES` in the relation inventory.
-The joined pattern reports
-`WILDCARD_PROJECTION`, `ROW_MULTIPLICATION`, and `LARGE_IN_LIST` once per
-execution under the default rule settings.
+The driver creates or refreshes `inspectsql.html` in the working directory
+every five seconds. Open it while the simulator is running and refresh your
+browser to see new observations. Type `stop` and press Enter in the simulator's
+terminal to stop adding queries, finish the current JDBC call, and publish the
+final report. The simulator discards any queued queries when it stops.
+
+## Change the workload
+
+The bundled [workload.sql](src/main/resources/workload.sql) includes literal
+variants, joins, a large `IN` list, aggregates, CTEs, reads of
+`INFORMATION_SCHEMA`, and a deliberate conversion error. The simulator shuffles
+the full list at the start of every pass, waits a random 100–500 ms before each
+submission, and queues every entry once per pass. It starts another
+shuffled pass after submitting the last entry. The single JDBC executor consumes
+the bounded queue in submission order. SQL errors are logged and the next
+query still runs.
+
+Use `-Dsimulator.workload.file=path/to/workload.sql` to load your own UTF-8
+file. Put one complete SQL statement on each line. Blank lines and lines that
+start with `--` are ignored. Use `-Dsimulator.delay.min-ms=100` and
+`-Dsimulator.delay.max-ms=500` to change the pacing. The minimum must be at
+least 1 ms. If standard input closes, the simulator keeps running until its
+process is stopped.
+
+After a full pass, search the report for the `CAST` pattern to see the
+successful executions and the deliberate failure. Expand patterns with a
+wildcard projection, `CROSS JOIN`, or a large `IN` list to see their findings.
+Find `INFORMATION_SCHEMA.TABLES` in the relation inventory.
 
 ## See notable execution warnings
 
 The simulator enables notable-event logging by default. Its bundled Log4j 2
 configuration writes `WARN` records from `io.github.icherg.inspectsql.events`
-to standard error. The expected integer conversion failures produce
+to standard error. The integer conversion failure in each pass produces
 `event=execution_failure` warnings. Copy the full `query` value from a warning
 into the HTML report's pattern search to find the query and its statistics.
 
@@ -55,10 +72,10 @@ JDBC source. The relation inventory attributes each pattern's full JDBC call
 time once to every relation it references and counts links hidden by the
 display limit.
 The file works offline. The pattern with a failed conversion shows the failure
-under **Recent notable events**. The simulator defaults to an HTML file when no
-driver reporting options are supplied. To select a custom HTML path or export JSON,
-set the driver's format, file destination, and path. Running the simulator again
-atomically replaces the file.
+under **Recent notable events**. Set `-Dinspectsql.report.interval=PT15S` to
+refresh the report every 15 seconds. To select a custom HTML path or export JSON,
+set the driver's format, file destination, and path. Each publication
+atomically replaces the report.
 
 ```shell
 java "-Dinspectsql.report.format=json" "-Dinspectsql.report.destination=file" "-Dinspectsql.report.file=inspectsql.json" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
@@ -75,15 +92,15 @@ To run the same application without observation, use the native JDBC URL:
 java "-Dsimulator.jdbc.url=jdbc:h2:mem:inspectsql_simulator" "-Dinspectsql.diagnostics.file=inspectsql-simulator/target/plain.log" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
 ```
 
-The application prints the JDBC results. Reports require an InspectSQL
-URL. With a fresh `plain.log` path, no diagnostic file is created by the native
-run. Observed runs append to their log file.
+The workload also runs through the native driver. Reports require an
+InspectSQL URL. Observed runs append to their diagnostic log.
 
 ## Use PostgreSQL or an existing JDBC application
 
 For PostgreSQL, supply `-Dsimulator.jdbc.url=jdbc:inspectsql:postgresql://localhost:5432/orders`,
 set `-Dsimulator.jdbc.user` to the database user, and pass the password through
-`SIMULATOR_JDBC_PASSWORD`. The simulator runs read-only statements.
+`SIMULATOR_JDBC_PASSWORD`. The bundled statements are read-only. Statements
+from a custom file run with the configured database user's permissions.
 
 In an existing application, put `inspectsql-jdbc` alongside the native JDBC
 driver and change the connection pool or application URL from
