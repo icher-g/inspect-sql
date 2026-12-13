@@ -2,6 +2,7 @@ package io.github.icherg.inspectsql.core.observation;
 
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryPattern;
+import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
 import java.util.*;
@@ -15,18 +16,19 @@ public record QuerySnapshot(
     Map<String, QueryPattern> catalog,
     Map<String, ExecutionStatistics> statistics,
     Map<QueryAnalysis.Reason, ExecutionStatistics> unavailable,
-    Optional<ExecutionStatistics> overflow,
+    @Nullable ExecutionStatistics overflow,
     Delivery delivery,
     long diagnosticWriteFailures,
-    Optional<String> sourceId,
-    Optional<String> analysisRevision
+    @Nullable String sourceId,
+    @Nullable String analysisRevision,
+    List<ExecutionEvent> events,
+    long evictedEvents
 ) {
     public QuerySnapshot {
         catalog = Map.copyOf(catalog);
         statistics = Map.copyOf(statistics);
         unavailable = Map.copyOf(unavailable);
-        Objects.requireNonNull(sourceId, "sourceId");
-        Objects.requireNonNull(analysisRevision, "analysisRevision");
+        events = List.copyOf(events);
     }
 
     public record Delivery(long accepted, long processed, long dropped, long abandoned) {
@@ -74,12 +76,11 @@ public record QuerySnapshot(
         Instant lastObservedAt,
         InspectionStatistics inspectionStatistics,
         UpdateCounts updateCounts,
-        Optional<BatchOutcome> batchOutcome
+        @Nullable BatchOutcome batchOutcome
     ) {
         public ExecutionStatistics {
             Objects.requireNonNull(invocations);
             Objects.requireNonNull(inspectionStatistics);
-            Objects.requireNonNull(batchOutcome);
         }
 
         public long executions() {
@@ -116,14 +117,6 @@ public record QuerySnapshot(
 
         public long omittedInspectionOccurrences() {
             return inspectionStatistics.omittedOccurrences();
-        }
-
-        public long batchExecutions() {
-            return batchOutcome.map(batch -> batch.invocations().count()).orElse(0L);
-        }
-
-        public long batchEntries() {
-            return batchOutcome.map(BatchOutcome::entries).orElse(0L);
         }
     }
 }

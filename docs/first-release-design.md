@@ -95,7 +95,8 @@ uses `inspectsql-diagnostics.log` by default and is written directly without
 starting either worker or registering a shutdown hook. Diagnostic output excludes
 SQL, bind values, and exception text.
 An unwritable destination is reflected in `diagnosticWriteFailures` in the
-snapshot. Invalid monitor configuration disables capture.
+snapshot. An invalid `inspectsql.diagnostics.file` path uses the default
+diagnostics files and records `INVALID_DIAGNOSTICS_FILE`.
 
 The JVM discovers the InspectSQL driver through the JDBC service provider
 file. Use `jdbc:inspectsql:<subprotocol>:...` to enable capture for an installed
@@ -168,7 +169,7 @@ per pattern and counts omitted result occurrences. Runtime inspector failures
 write `INSPECTOR_FAILED` and allow the remaining checks and execution statistics
 to proceed.
 
-JDBC takes a snapshot of system properties through `InspectSqlConfiguration`
+JDBC takes a snapshot of system properties through `Configuration`
 when the monitor starts. The comma-separated IDs in `inspectsql.inspectors`
 select from the built-in inspector registry. The default list contains
 `inspectsql.structure`. Inspectors read their own settings from that same
@@ -379,9 +380,12 @@ connection. Changing the JDBC URL and deployment settings is sufficient for
 an existing application that uses a JDBC URL.
 
 At startup the driver reads JVM system properties through
-`InspectSqlConfiguration`. Use the same configuration snapshot for source
-monitors and the report worker for the life of that driver runtime. A future
-configuration file can supply the same keys through `InspectSqlConfiguration`.
+`Configuration`, which provides typed settings, defaults, and validation.
+The driver shares the configuration snapshot across source monitors and the
+report worker for the life of the runtime. If the properties
+cannot be read, the driver uses defaults and records
+`CONFIGURATION_READ_FAILED` in the default diagnostics log. A future
+configuration file can supply the same keys through `Configuration`.
 The snapshot API supports application-controlled inspection and export.
 
 | JVM property | Default | Behavior |
@@ -391,22 +395,32 @@ The snapshot API supports application-controlled inspection and export.
 | `inspectsql.report.file` | Unset | Supplies the path for a file destination. Relative paths resolve from the process working directory. |
 | `inspectsql.report.format` | `text` | Selects `text`, `html`, or `json`. Standard streams support text and JSON. |
 | `inspectsql.report.interval` | Unset | A positive ISO-8601 duration enables periodic output. |
+| `inspectsql.report.file-window` | Unset | For a file destination, a positive ISO-8601 duration such as `PT1H` creates a separate file per runtime window. |
 | `inspectsql.report.on-close` | `true` | Writes a final report when the runtime closes gracefully. |
+| `inspectsql.report.pattern-limit` | All retained patterns | A positive count limits each source to patterns with the most total JDBC call time. Linked records omitted by this selection are counted. |
+| `inspectsql.report.max-sql-characters` | `65536` | Limits the displayed normalized SQL per pattern, measured in UTF-16 code units. A positive value sets the limit and `0` includes the full normalized SQL. |
+| `inspectsql.events.capacity` | `100` | A positive count bounds the recent-event history per source. |
+| `inspectsql.events.slow-threshold` | `PT1S` | A positive ISO-8601 duration sets the minimum JDBC call time for a slow event. Failed calls always qualify. |
+
+If either event setting is invalid, the driver uses the default capacity and
+slow threshold and records `INVALID_EVENT_CONFIGURATION`.
 
 The default opt-in URL produces a text report on graceful shutdown. A
-long-running service can refresh an HTML file every minute by passing these
-JVM options to its existing launcher.
+long-running service can refresh the active HTML report every minute and
+start a new file each hour with these JVM options.
 
 ```text
 -Dinspectsql.report.destination=file
 -Dinspectsql.report.file=reports/inspectsql.html
 -Dinspectsql.report.format=html
 -Dinspectsql.report.interval=PT1M
+-Dinspectsql.report.file-window=PT1H
 ```
 
-Validate destination, format, and triggers at startup. Invalid reporting
-settings disable report output for the runtime and produce a value-free
-diagnostic. JDBC observation continues. Diagnostic logging uses
+Validate reporting settings at startup. An invalid setting disables automatic
+output for the runtime while JDBC observation continues. The
+`INVALID_REPORT_CONFIGURATION` diagnostic includes the property name and its
+requirement. Diagnostic logging uses
 `inspectsql.diagnostics.file` independently. Optional notable-event logging
 uses the application's SLF4J routing and is enabled separately through
 configuration.
@@ -449,16 +463,33 @@ Use one destination and one reporting worker per driver runtime. Each output
 cycle takes an immutable snapshot from each active source and writes one
 report with source identities and separate per-source statistics. Periodic
 reports contain the current retained totals. A file contains the latest
-complete report. Write it to a temporary sibling and replace the destination
-atomically, preserving the previous file if replacement fails. Standard streams
-receive complete reports and remain open.
+complete report. Stream UTF-8 output to a temporary sibling and replace the
+destination atomically after the write finishes. A write or replacement failure
+preserves the previous file. Standard streams remain open after publication.
+On shared standard streams, application output can appear between report chunks.
+
+When file windows are enabled, the configured path supplies the directory, base
+name, and extension. Each filename includes the window's UTC start time and the
+runtime ID, so restarts and concurrent runtimes can keep their own reports.
+Windows start when the report worker starts. Periodic output refreshes the
+active file, a boundary publishes the completed window, and graceful shutdown
+publishes the active window when final output is enabled. Boundaries publish
+even without a periodic interval. If publication falls behind by several
+windows, the worker coalesces overdue boundaries into the latest available
+snapshot for the window it was tracking.
+
+The files contain cumulative snapshots of each runtime's retained workload.
+Each snapshot preserves the events available at publication. Queue drops
+and event evictions between publications can still leave gaps. Shorter
+windows preserve snapshots more often, and `inspectsql.events.capacity`
+controls how many events a snapshot can include per source. InspectSQL leaves the files
+available for the deployer's retention policy.
 
 Coalesce overdue periodic requests and serialize writes to the destination.
 A final report takes priority over any queued periodic request.
 Keep formatting and I/O off the observation and JDBC execution threads.
 Count output failures and report them through value-free diagnostics. Event
-logging has its own bounded queue and drop counter. Historical storage and
-rotating report files are later work.
+logging has its own bounded queue and drop counter.
 
 ### Lifecycle and ownership
 

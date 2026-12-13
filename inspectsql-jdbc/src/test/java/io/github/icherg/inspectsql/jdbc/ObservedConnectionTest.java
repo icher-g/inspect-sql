@@ -2,6 +2,7 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot.Delivery;
@@ -27,6 +28,7 @@ import java.sql.Wrapper;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -66,8 +68,7 @@ class ObservedConnectionTest {
         });
         var reason = QueryAnalysis.Reason.UNSUPPORTED_SQL;
 
-        try (var monitor = new QueryMonitor(new ObservationLog(logDirectory.resolve("diagnostics.log")),
-            sql -> new QueryAnalysis.Unavailable(reason))) {
+        try (var monitor = monitor(sql -> new QueryAnalysis.Unavailable(reason))) {
             try (var observed = ObservedConnection.wrap(connection, monitor);
                  var statement = observed.prepareStatement("SELECT 1")) {
                 assertSame(result, statement.executeQuery().unwrap(VendorAccess.class));
@@ -77,7 +78,7 @@ class ObservedConnectionTest {
                 assertSame(driverError, assertThrows(AbstractMethodError.class, statement::executeQuery));
             }
             assertTrue(closed.get());
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            monitor.closeWithin(Duration.ofSeconds(5));
             var stats = monitor.snapshot().unavailable().get(reason);
             assertEquals(3, stats.executions());
             assertEquals(2, stats.failures());
@@ -154,7 +155,7 @@ class ObservedConnectionTest {
             assertEquals(3L, query.executeLargeUpdate());
             assertSame(error, assertThrows(SQLException.class, () -> query.execute(statementSql)));
 
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            monitor.closeWithin(Duration.ofSeconds(5));
             assertEquals(new Delivery(18, 18, 0, 0), monitor.snapshot().delivery());
             var stats = monitor.snapshot().unavailable().get(reason);
             assertEquals(18, stats.executions());
@@ -244,15 +245,16 @@ class ObservedConnectionTest {
             intCounts[1] = 100;
             longCounts[0] = 200;
 
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            monitor.closeWithin(Duration.ofSeconds(5));
             assertEquals(new Delivery(5, 5, 0, 0), monitor.snapshot().delivery());
             var stats = monitor.snapshot().unavailable().get(reason);
-            assertEquals(5, stats.batchExecutions());
-            assertEquals(11, stats.batchEntries());
             assertEquals(2, stats.failures());
             var expectedCounts = new UpdateCounts(7_000_000_007L, 5, 2, 2);
             assertEquals(expectedCounts, stats.updateCounts());
-            var batchOutcome = stats.batchOutcome().orElseThrow();
+            var batchOutcome = stats.batchOutcome();
+            assertNotNull(batchOutcome);
+            assertEquals(5, batchOutcome.invocations().count());
+            assertEquals(11, batchOutcome.entries());
             assertEquals(expectedCounts, batchOutcome.updateCounts());
             assertEquals(2, batchOutcome.unreportedEntries());
             assertEquals(stats.invocations(), batchOutcome.invocations());
@@ -360,7 +362,7 @@ class ObservedConnectionTest {
             connection.close();
             assertTrue(connection.isClosed());
 
-            assertTrue(monitor.awaitProcessed(Duration.ofSeconds(5)));
+            monitor.closeWithin(Duration.ofSeconds(5));
             assertEquals(new Delivery(3, 3, 0, 0), monitor.snapshot().delivery());
             assertEquals(3, executionCalls.get());
             var stats = monitor.snapshot().unavailable().get(reason);
@@ -373,14 +375,15 @@ class ObservedConnectionTest {
     void disabledMonitorReturnsTheDriverConnectionAndLogsTheError() throws Exception {
         var connection = stub(Connection.class, (proxy, method, args) -> null);
         var log = logDirectory.resolve("diagnostics.log");
-        try (var monitor = new QueryMonitor(new ObservationLog(log), null)) {
+        try (var monitor = monitor(null)) {
             assertSame(connection, ObservedConnection.wrap(connection, monitor));
         }
         assertTrue(Files.readString(log).contains("ERROR INVALID_CONFIGURATION"));
     }
 
     private QueryMonitor monitor(SqlAnalyzer analyzer) {
-        return new QueryMonitor(new ObservationLog(logDirectory.resolve("diagnostics.log")), analyzer);
+        var log = new ObservationLog(UUID.randomUUID(), null, logDirectory.resolve("diagnostics.log"));
+        return QueryMonitor.withEvents(log, analyzer, Configuration.defaults().getEventLimits());
     }
 
     private static Connection connectionFor(Statement statement, PreparedStatement prepared) {

@@ -8,10 +8,17 @@ structures that deserve investigation. A query catalog gives each parameterized
 structure a stable ID. Reports link it to SQM-derived findings, relation usage,
 execution statistics, and recent notable events.
 
-The planned driver-owned reporter writes a text report to stdout on graceful
+The driver writes a text report to stdout on graceful
 shutdown. Deployment settings select periodic output, a file destination,
 HTML, or JSON. The application enables observation through its JDBC URL.
 See the [reporting design](docs/first-release-design.md#deployment-configuration).
+
+For file output, set `-Dinspectsql.report.file-window=PT1H` to keep a
+separate report file for each hour of the driver runtime. Use
+`-Dinspectsql.report.interval=PT5M` to refresh the active file every five
+minutes. At each boundary the driver saves the completed window as a
+timestamped snapshot and keeps earlier files. Each snapshot contains
+cumulative statistics and the events still retained when it was taken.
 
 ## Status
 
@@ -20,8 +27,8 @@ pattern ID and a normalized SQM statement for diagnostics and report rendering.
 The analysis fixtures cover PostgreSQL and MySQL. The JDBC driver observes
 statement and prepared-statement executions through a JDBC URL prefix and builds
 an immutable snapshot. The text report shows each pattern's SQL, execution
-counts, JDBC call timings, and findings. The simulator currently formats and
-prints that snapshot explicitly.
+counts, JDBC call timings, and findings. The simulator uses the same automatic
+reporting path as other JDBC applications.
 
 ```java
 var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new));
@@ -57,17 +64,18 @@ potential row multiplication in Cartesian joins, and explicit `IN` or
 `NOT IN` lists above the configured number of entries. `COUNT(*)` does not
 trigger a finding. A row in a tuple list counts as one entry.
 
-Standalone callers can create an `InspectSqlConfiguration` from their
+Standalone callers can create an `Configuration` from their
 application settings and pass the enabled built-in inspectors to `QueryAnalyzer`.
 
 ```java
-var configuration = InspectSqlConfiguration.of(Map.of(
+var configuration = Configuration.of(Map.of(
     "inspectsql.inspectors.inspectsql.structure.inListThreshold", "50",
     "inspectsql.inspectors.inspectsql.structure.wildcardProjection", "false"));
-var analyzer = new QueryAnalyzer(profile, parsers, QueryInspectors.configured(configuration));
+var inspectors = QueryInspectors.configured(configuration, () -> System.err.println("Invalid inspector configuration"));
+var analyzer = new QueryAnalyzer(profile, parsers, inspectors);
 ```
 
-Import `InspectSqlConfiguration` from `io.github.icherg.inspectsql.core.configuration`.
+Import `Configuration` from `io.github.icherg.inspectsql.core.configuration`.
 You can also pass an explicit list of inspectors to `QueryAnalyzer`.
 The two-argument constructor runs parsing and normalization with an empty list.
 
@@ -93,21 +101,39 @@ Use a `QueryRenderer` with the matching SQM dialect as in the example above.
 ```java
 var driver = (InspectSqlDriver) DriverManager.getDriver(inspectSqlUrl);
 var renderer = new QueryRenderer(renderers);
-driver.snapshot("postgresql")
-    .map(snapshot -> QueryReport.from(snapshot, renderer))
-    .map(QueryReport::text)
-    .ifPresent(System.out::print);
+int maxSqlCharacters = Configuration.fromSystemProperties().getReportMaxSqlCharacters();
+var reports = driver.snapshots().stream()
+    .map(snapshot -> QueryReport.from(snapshot, renderer, maxSqlCharacters))
+    .toArray(QueryReport[]::new);
+try (var output = Files.newOutputStream(Path.of("inspectsql.html"))) {
+    new HtmlInspectWriter().write(output, reports);
+}
 ```
 
-`QueryReport` is in `io.github.icherg.inspectsql.core.report`. Each pattern
-includes normalized SQL and a summary of its SQM structure, even when no
-findings were observed. Write `report.html()` to a UTF-8 file for an offline
-report with search by pattern ID, SQL, or relation, sortable workload metrics,
-and expandable details. The relation inventory shows read and write usage.
-To combine observed sources in one report, build one `QueryReport` per
-snapshot returned by `InspectSqlDriver.snapshots()` and pass them to
-`HtmlInspectWriter.writeSources(...)`. The
-[simulator](inspectsql-simulator/README.md) can generate an example.
+`QueryReport`, `InspectWriter`, and the three report writers are in
+`io.github.icherg.inspectsql.core.report`. Each writer takes a caller-owned
+`OutputStream` and one or more reports through `write(output, reports...)`.
+The writer streams one UTF-8 document and leaves the stream open.
+Report and snapshot records mark fields that can be absent with `@Nullable`.
+
+Each pattern includes normalized SQL and a summary of its SQM structure,
+even when no findings were observed. The offline HTML report supports search
+by pattern ID, SQL, or relation, sortable workload metrics,
+and expandable details with recent slow or failed calls. The relation inventory
+shows read and write usage. Use `JsonInspectWriter` to export the same source
+snapshot using schema version 1, nanosecond durations, and UTC timestamps.
+Each source has a catalog, statistics and retained events linked by
+`patternId`. Coverage includes observation loss, catalog overflow, and
+event evictions. `filterPatterns(...)` keeps linked statistics and events
+with the selected patterns and counts the omissions.
+
+Reports default to 65,536 characters of normalized SQL per pattern. Set
+`-Dinspectsql.report.max-sql-characters=131072` to raise the limit or
+`-Dinspectsql.report.max-sql-characters=0` to include the full normalized SQL.
+Programmatic exports can pass the limit to
+`QueryReport.from(snapshot, renderer, maxSqlCharacters)`.
+
+The [simulator](inspectsql-simulator/README.md) can generate an example.
 
 The text view shows total, successful, and failed
 executions alongside total, average, minimum, and maximum JDBC call time in
@@ -135,7 +161,7 @@ their inspector IDs.
 `QueryInspectors.configured` selects enabled built-ins from the comma-separated
 `inspectsql.inspectors` setting. It defaults to `inspectsql.structure`.
 An empty value disables all inspectors. JDBC reads InspectSQL system properties
-into an `InspectSqlConfiguration` when each source monitor starts. Embedded
+into an `Configuration` when its first source monitor starts. Embedded
 applications can supply their own `QueryInspector` instances in the analyzer's
 list.
 

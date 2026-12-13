@@ -7,7 +7,6 @@ import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 
 import static io.github.icherg.inspectsql.core.observation.QuerySnapshot.*;
 
@@ -22,6 +21,7 @@ public final class QueryMonitor implements AutoCloseable {
     private final SqlAnalyzer analyzer;
     private final String analysisRevision;
     private final Limits limits;
+    private final EventLimits eventLimits;
     private final Thread worker;
     private final ObservationLog diagnostics;
 
@@ -33,6 +33,8 @@ public final class QueryMonitor implements AutoCloseable {
     private final Map<String, Statistics> statistics = new HashMap<>();
     private final Map<QueryAnalysis.Reason, Statistics> unavailable = new HashMap<>();
     private final Statistics overflow = new Statistics();
+    private final ArrayDeque<ExecutionEvent> events = new ArrayDeque<>();
+    private long evictedEvents;
     private boolean accepting = true;
     private boolean stopped;
     private boolean aborted;
@@ -42,20 +44,15 @@ public final class QueryMonitor implements AutoCloseable {
     private long abandoned;
 
     /**
-     * Uses the supplied diagnostics log and closes it when the monitor stops.
-     */
-    public QueryMonitor(ObservationLog diagnostics, SqlAnalyzer analyzer) {
-        this(diagnostics, analyzer, DEFAULT_LIMITS);
-    }
-
-    /**
      * Uses the supplied diagnostics log and limits for a single analyzer.
+     * The monitor closes the diagnostics log when it stops.
      */
-    public QueryMonitor(ObservationLog diagnostics, SqlAnalyzer analyzer, Limits limits) {
+    public QueryMonitor(ObservationLog diagnostics, SqlAnalyzer analyzer, Limits limits, EventLimits eventLimits) {
         this.diagnostics = diagnostics;
         this.runtimeId = diagnostics.runtimeId();
         this.analyzer = analyzer;
         this.analysisRevision = analysisRevision(analyzer);
+        this.eventLimits = Objects.requireNonNull(eventLimits);
         if (analyzer == null || limits == null || !limits.isValid()) {
             this.limits = DEFAULT_LIMITS;
             this.worker = null;
@@ -76,6 +73,10 @@ public final class QueryMonitor implements AutoCloseable {
             }
             this.worker = started;
         }
+    }
+
+    public static QueryMonitor withEvents(ObservationLog diagnostics, SqlAnalyzer analyzer, EventLimits eventLimits) {
+        return new QueryMonitor(diagnostics, analyzer, DEFAULT_LIMITS, eventLimits);
     }
 
     private static String analysisRevision(SqlAnalyzer analyzer) {
@@ -114,13 +115,6 @@ public final class QueryMonitor implements AutoCloseable {
     /**
      * Offers an observation without waiting for queue space or running analysis on this thread.
      */
-    public boolean recordExecution(String sql, long elapsedNanos, boolean failed) {
-        return recordExecution(sql, elapsedNanos, failed, ExecutionDetails.UNSPECIFIED);
-    }
-
-    /**
-     * Offers an observation with optional driver outcome details.
-     */
     public boolean recordExecution(String sql, long elapsedNanos, boolean failed, ExecutionDetails details) {
         Objects.requireNonNull(details);
         synchronized (mailbox) {
@@ -145,38 +139,6 @@ public final class QueryMonitor implements AutoCloseable {
         }
     }
 
-    /**
-     * Waits for observations accepted before this call, up to the supplied deadline.
-     */
-    public boolean awaitProcessed(Duration timeout) {
-        if (timeout == null || timeout.isNegative() || timeout.compareTo(MAX_WAIT) > 0) {
-            diagnostics.record(ObservationLog.Code.INVALID_WAIT);
-            return false;
-        }
-        long budget = timeout.toNanos();
-        long start = System.nanoTime();
-        synchronized (mailbox) {
-            long target = accepted;
-            while (processed < target && !stopped && !aborted) {
-                long remaining = budget - (System.nanoTime() - start);
-                if (remaining <= 0) {
-                    if (budget > 0) {
-                        diagnostics.record(ObservationLog.Code.WAIT_TIMED_OUT);
-                    }
-                    return false;
-                }
-                try {
-                    TimeUnit.NANOSECONDS.timedWait(mailbox, remaining);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    diagnostics.record(ObservationLog.Code.WAIT_INTERRUPTED);
-                    return false;
-                }
-            }
-            return processed >= target;
-        }
-    }
-
     public QuerySnapshot snapshot() {
         synchronized (statsLock) {
             Delivery delivery;
@@ -188,11 +150,13 @@ public final class QueryMonitor implements AutoCloseable {
                 catalog,
                 copyStatistics(statistics),
                 copyStatistics(unavailable),
-                overflow.invocations.count == 0 ? Optional.empty() : Optional.of(overflow.snapshot()),
+                overflow.invocations.count == 0 ? null : overflow.snapshot(),
                 delivery,
                 diagnostics.writeFailures(),
-                Optional.ofNullable(diagnostics.sourceId()),
-                Optional.ofNullable(analysisRevision));
+                diagnostics.sourceId(),
+                analysisRevision,
+                List.copyOf(events),
+                evictedEvents);
         }
     }
 
@@ -201,36 +165,44 @@ public final class QueryMonitor implements AutoCloseable {
      */
     @Override
     public void close() {
+        closeWithin(limits.shutdownTimeout());
+    }
+
+    /**
+     * Stops and drains this monitor within the supplied shutdown budget.
+     */
+    public void closeWithin(Duration timeout) {
         long start = System.nanoTime();
+        stopAccepting();
         if (Thread.currentThread() == worker) {
-            stopAccepting();
             return;
         }
         try {
-            closeWorker();
+            closeWorker(timeout);
         } finally {
-            long remaining = limits.shutdownTimeout().toNanos() - (System.nanoTime() - start);
+            long remaining = timeout.toNanos() - (System.nanoTime() - start);
             diagnostics.close(Duration.ofNanos(Math.max(0, remaining)));
         }
     }
 
-    private void stopAccepting() {
+    /**
+     * Stops admitting work while the worker continues to drain the queue.
+     */
+    public void stopAccepting() {
         synchronized (mailbox) {
             accepting = false;
             mailbox.notifyAll();
         }
     }
 
-    private void closeWorker() {
+    private void closeWorker(Duration timeout) {
         synchronized (mailbox) {
             if (aborted || stopped) {
                 return;
             }
-            accepting = false;
-            mailbox.notifyAll();
         }
         try {
-            if (worker.join(limits.shutdownTimeout())) {
+            if (worker.join(timeout)) {
                 return;
             }
         } catch (InterruptedException e) {
@@ -260,7 +232,6 @@ public final class QueryMonitor implements AutoCloseable {
                         }
                         aggregate(observation, analysis);
                         processed++;
-                        mailbox.notifyAll();
                     }
                 }
             }
@@ -293,7 +264,6 @@ public final class QueryMonitor implements AutoCloseable {
             abandoned += newlyAbandoned;
         }
         pending.clear();
-        mailbox.notifyAll();
     }
 
     private QueryAnalysis analyze(Observation observation) {
@@ -318,6 +288,7 @@ public final class QueryMonitor implements AutoCloseable {
                 if (statistics.size() >= limits.maxQueryGroups()) {
                     overflow.add(observation);
                     diagnostics.record(ObservationLog.Code.CATALOG_FULL);
+                    retainEvent(observation, null, null, true);
                     return;
                 }
                 catalog.put(pattern.id(), pattern);
@@ -326,10 +297,12 @@ public final class QueryMonitor implements AutoCloseable {
             }
             stats.add(observation);
             stats.addInspections(inspections);
+            retainEvent(observation, pattern.id(), null, false);
         }
         else
             if (analysis instanceof QueryAnalysis.Unavailable(QueryAnalysis.Reason reason)) {
                 unavailable.computeIfAbsent(reason, ignored -> new Statistics()).add(observation);
+                retainEvent(observation, null, reason, false);
                 diagnostics.record(switch (reason) {
                     case NO_SQL -> ObservationLog.Code.NO_SQL;
                     case DIALECT_NOT_REGISTERED -> ObservationLog.Code.DIALECT_NOT_REGISTERED;
@@ -338,6 +311,29 @@ public final class QueryMonitor implements AutoCloseable {
                     case ANALYSIS_FAILED -> ObservationLog.Code.ANALYSIS_FAILED;
                 });
             }
+    }
+
+    private void retainEvent(Observation observation, String patternId, QueryAnalysis.Reason unavailable, boolean catalogOverflow) {
+        boolean slow = observation.elapsedNanos() >= eventLimits.slowThreshold().toNanos();
+        if (!slow && !observation.failed()) {
+            return;
+        }
+        if (events.size() == eventLimits.capacity()) {
+            events.removeFirst();
+            evictedEvents++;
+        }
+        var details = observation.details();
+        events.addLast(new ExecutionEvent(observation.completedAt(), patternId,
+            unavailable, catalogOverflow, observation.elapsedNanos(), observation.failed(), slow,
+            details.kind(), details.sqlState(), details.vendorCode()));
+    }
+
+    public record EventLimits(int capacity, Duration slowThreshold) {
+        public EventLimits {
+            if (capacity <= 0 || slowThreshold.isZero() || slowThreshold.isNegative() || slowThreshold.compareTo(MAX_WAIT) > 0) {
+                throw new IllegalArgumentException("Invalid notable event retention settings");
+            }
+        }
     }
 
     public record Limits(int queueCapacity, int maxQueryGroups, Duration shutdownTimeout) {
@@ -434,8 +430,8 @@ public final class QueryMonitor implements AutoCloseable {
             var inspections = new ArrayList<CountedInspection>(inspectionCounts.size());
             inspectionCounts.forEach((inspection, count) -> inspections.add(new CountedInspection(inspection, count)));
             var batchOutcome = batchInvocations.count == 0
-                ? Optional.<BatchOutcome>empty()
-                : Optional.of(new BatchOutcome(batchInvocations.snapshot(), batchEntries, unreportedBatchEntries, batchUpdateCounts));
+                ? null
+                : new BatchOutcome(batchInvocations.snapshot(), batchEntries, unreportedBatchEntries, batchUpdateCounts);
             return new ExecutionStatistics(invocations.snapshot(), first, last,
                 new InspectionStatistics(inspections, omittedInspectionOccurrences), updateCounts, batchOutcome);
         }

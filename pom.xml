@@ -16,12 +16,25 @@
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
         <sqm.version>0.5.1</sqm.version>
+        <jackson.version>2.21.8</jackson.version>
+        <jspecify.version>1.0.0</jspecify.version>
         <junit.version>5.10.3</junit.version>
         <postgresql.version>42.7.15</postgresql.version>
         <h2.version>2.5.252</h2.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     </properties>
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
     <build>
         <plugins>
             <plugin>

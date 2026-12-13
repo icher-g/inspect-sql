@@ -2,6 +2,7 @@ package io.github.icherg.inspectsql.core.analysis;
 
 import io.sqm.core.*;
 import io.sqm.core.collect.TableRefsCollector;
+import org.jspecify.annotations.Nullable;
 
 import java.util.*;
 
@@ -14,7 +15,7 @@ public record QueryStructure(
     Map<String, Long> counts,
     List<TableReference> namedReferences,
     long omittedNamedReferences,
-    Optional<TableReference> target
+    @Nullable TableReference target
 ) {
     private static final int MAX_NAMED_REFERENCES = 64;
     private static final StructureCollector COUNTS = new StructureCollector(List.of(
@@ -43,11 +44,12 @@ public record QueryStructure(
         statement.accept(collector);
         var references = collector.getTableRefs().stream().filter(Table.class::isInstance).map(Table.class::cast).toList();
         var retained = references.stream().limit(MAX_NAMED_REFERENCES).map(TableReference::from).toList();
+        var target = writeTarget(statement);
         return new QueryStructure(kind(statement), COUNTS.collect(statement), retained,
-            references.size() - retained.size(), Optional.ofNullable(writeTarget(statement)).map(TableReference::from));
+            references.size() - retained.size(), target == null ? null : TableReference.from(target));
     }
 
-    static Table writeTarget(Statement statement) {
+    static @Nullable Table writeTarget(Statement statement) {
         return switch (statement) {
             case InsertStatement insert -> insert.table();
             case UpdateStatement update -> update.table();

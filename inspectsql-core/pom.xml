@@ -11,6 +11,11 @@
     <artifactId>inspectsql-core</artifactId>
     <dependencies>
         <dependency>
+            <groupId>org.jspecify</groupId>
+            <artifactId>jspecify</artifactId>
+            <version>${jspecify.version}</version>
+        </dependency>
+        <dependency>
             <groupId>io.github.icher-g</groupId>
             <artifactId>sqm-core</artifactId>
             <version>${sqm.version}</version>
@@ -29,6 +34,18 @@
             <groupId>io.github.icher-g</groupId>
             <artifactId>sqm-json</artifactId>
             <version>${sqm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jdk8</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
         <dependency>
             <groupId>io.github.icher-g</groupId>

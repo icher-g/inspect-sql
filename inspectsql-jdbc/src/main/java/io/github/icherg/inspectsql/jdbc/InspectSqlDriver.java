@@ -2,11 +2,12 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.analysis.QueryInspectors;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
-import io.github.icherg.inspectsql.core.configuration.InspectSqlConfiguration;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.*;
 import java.time.Duration;
@@ -19,24 +20,32 @@ import java.util.logging.Logger;
 public final class InspectSqlDriver implements Driver {
     private static final String PREFIX = "jdbc:inspectsql:";
     private static final String JDBC_PREFIX = "jdbc:";
+    private static final long SHUTDOWN_NANOS = Duration.ofSeconds(5).toNanos();
+    private static final long FINAL_REPORT_NANOS = Duration.ofSeconds(1).toNanos();
+    private static final long DIAGNOSTICS_NANOS = Duration.ofMillis(250).toNanos();
 
     static {
         try {
             var driver = new InspectSqlDriver();
-            DriverManager.registerDriver(driver, driver::stopMonitoring);
+            DriverManager.registerDriver(driver, () -> driver.closeRuntime(false));
         } catch (SQLException | RuntimeException e) {
             logStartupFailure(null);
         }
     }
 
     private final Map<String, QueryMonitor> monitors = new HashMap<>();
+    private final UUID runtimeId = UUID.randomUUID();
+    private Configuration configuration = Configuration.defaults();
+    private Path diagnosticsPath;
+    private ObservationLog runtimeDiagnostics;
+    private RuntimeReporter reporter;
     private Thread shutdownHook;
     private boolean monitoringStopped;
 
     private static void logStartupFailure(String sourceId) {
         Path path;
         try {
-            path = diagnosticPath(InspectSqlConfiguration.fromSystemProperties());
+            path = Configuration.fromSystemProperties().getDiagnosticsFile();
         } catch (RuntimeException e) {
             path = null;
         }
@@ -61,17 +70,41 @@ public final class InspectSqlDriver implements Driver {
         return JDBC_PREFIX + url.substring(PREFIX.length());
     }
 
-    private static QueryMonitor configureMonitor(String sourceId) {
-        InspectSqlConfiguration configuration;
-        Path path;
+    private static Duration remaining(long start, long reservedNanos) {
+        return Duration.ofNanos(Math.max(0, SHUTDOWN_NANOS - (System.nanoTime() - start) - reservedNanos));
+    }
+
+    private void configureRuntime() {
+        boolean readFailed = false;
         try {
-            configuration = InspectSqlConfiguration.fromSystemProperties();
-            path = diagnosticPath(configuration);
+            configuration = Configuration.fromSystemProperties();
         } catch (RuntimeException e) {
-            return new QueryMonitor(new ObservationLog(sourceId, null), null);
+            configuration = Configuration.defaults();
+            readFailed = true;
         }
 
-        var diagnostics = new ObservationLog(sourceId, path);
+        boolean invalidDiagnosticsFile = false;
+        try {
+            diagnosticsPath = configuration.getDiagnosticsFile();
+        } catch (InvalidPathException e) {
+            diagnosticsPath = null;
+            invalidDiagnosticsFile = true;
+        }
+
+        runtimeDiagnostics = new ObservationLog(runtimeId, null, diagnosticsPath);
+        if (readFailed) {
+            runtimeDiagnostics.recordConfigurationReadFailure();
+        }
+        if (invalidDiagnosticsFile) {
+            runtimeDiagnostics.recordInvalidDiagnosticsFile();
+        }
+        if (configuration.hasInvalidEventSettings()) {
+            runtimeDiagnostics.recordEventConfigurationFailure();
+        }
+    }
+
+    private QueryMonitor configureMonitor(String sourceId) {
+        var diagnostics = new ObservationLog(runtimeId, sourceId, diagnosticsPath);
         SqlAnalyzer analyzer;
         try {
             analyzer = JdbcDialects.analyzerFor(
@@ -80,31 +113,7 @@ public final class InspectSqlDriver implements Driver {
         } catch (RuntimeException e) {
             analyzer = null;
         }
-        return new QueryMonitor(diagnostics, analyzer);
-    }
-
-    private static Path diagnosticPath(InspectSqlConfiguration configuration) {
-        return configuration.find("inspectsql.diagnostics.file").filter(path -> !path.isBlank())
-            .map(Path::of).orElse(null);
-    }
-
-    synchronized QueryMonitor currentMonitor(String sourceId) {
-        return monitors.get(sourceId.toLowerCase(Locale.ROOT));
-    }
-
-    /**
-     * Waits for the active source to process observations accepted before this call.
-     */
-    public boolean awaitProcessed(String sourceId, Duration timeout) {
-        var monitor = currentMonitor(sourceId);
-        return monitor != null && monitor.awaitProcessed(timeout);
-    }
-
-    /**
-     * Returns the observations processed so far for an active JDBC source.
-     */
-    public Optional<QuerySnapshot> snapshot(String sourceId) {
-        return Optional.ofNullable(currentMonitor(sourceId)).map(QueryMonitor::snapshot);
+        return QueryMonitor.withEvents(diagnostics, analyzer, configuration.getEventLimits());
     }
 
     /**
@@ -123,12 +132,16 @@ public final class InspectSqlDriver implements Driver {
             return null;
         }
         boolean first = monitors.isEmpty();
-        var monitor = monitors.computeIfAbsent(sourceId, InspectSqlDriver::configureMonitor);
+        if (first) {
+            configureRuntime();
+        }
+        var monitor = monitors.computeIfAbsent(sourceId, this::configureMonitor);
         if (first) {
             try {
-                var hook = new Thread(this::closeMonitors, "inspectsql-shutdown");
+                var hook = new Thread(() -> closeRuntime(true), "inspectsql-shutdown");
                 Runtime.getRuntime().addShutdownHook(hook);
                 shutdownHook = hook;
+                reporter = RuntimeReporter.start(configuration, this::snapshots, runtimeDiagnostics, runtimeId);
             } catch (RuntimeException e) {
                 monitor.recordInstrumentationFailure();
             }
@@ -136,22 +149,46 @@ public final class InspectSqlDriver implements Driver {
         return monitor;
     }
 
-    private synchronized void stopMonitoring() {
-        if (shutdownHook != null) {
+    private void closeRuntime(boolean fromHook) {
+        long start = System.nanoTime();
+        List<QueryMonitor> active;
+        Thread hook;
+        synchronized (this) {
+            if (monitoringStopped) {
+                return;
+            }
+            monitoringStopped = true;
+            hook = shutdownHook;
+            shutdownHook = null;
+            active = List.copyOf(monitors.values());
+            if (reporter != null) {
+                reporter.stopPeriodic();
+            }
+            active.forEach(QueryMonitor::stopAccepting);
+        }
+        if (hook != null && !fromHook) {
             try {
-                Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                Runtime.getRuntime().removeShutdownHook(hook);
             } catch (RuntimeException e) {
-                monitors.values().forEach(QueryMonitor::recordInstrumentationFailure);
+                active.forEach(QueryMonitor::recordInstrumentationFailure);
             }
         }
-        closeMonitors();
-    }
-
-    private synchronized void closeMonitors() {
-        monitoringStopped = true;
-        shutdownHook = null;
-        monitors.values().forEach(QueryMonitor::close);
-        monitors.clear();
+        try {
+            long publicationReserve = reporter == null ? 0 : FINAL_REPORT_NANOS;
+            for (var monitor : active) {
+                monitor.closeWithin(remaining(start, publicationReserve + DIAGNOSTICS_NANOS));
+            }
+            if (reporter != null) {
+                reporter.finish(remaining(start, DIAGNOSTICS_NANOS));
+            }
+        } finally {
+            if (runtimeDiagnostics != null) {
+                runtimeDiagnostics.close(remaining(start, 0));
+            }
+            synchronized (this) {
+                monitors.clear();
+            }
+        }
     }
 
     @Override
