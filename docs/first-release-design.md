@@ -50,7 +50,7 @@ execution observation must survive unsupported SQL, including DDL.
 | `inspectsql-core` | Configuration, execution events, bounded processing, SQM adapter, query catalog, workload analytics, notable events, snapshots, lifecycle, reporting |
 | `inspectsql-jdbc` | Discoverable JDBC driver, internal connection and statement wrappers, execution capture, and reporting lifecycle wiring |
 | `inspectsql-simulator` | Runnable JDBC workload for checking connection wiring and diagnostics |
-| `inspectsql-it` | Opt-in PostgreSQL tests with Testcontainers |
+| `inspectsql-it` | Hibernate and HikariCP tests on H2 and opt-in PostgreSQL tests with Testcontainers |
 
 Core must not depend on Spring, a JDBC driver, or a logging implementation.
 Add dependency versions when used and manage them in the parent. Analysis and

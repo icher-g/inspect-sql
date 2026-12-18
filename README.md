@@ -236,6 +236,37 @@ outside observation. `unwrap` and `isWrapperFor` recognize JDBC interfaces
 implemented by the wrapper and delegate other requests to the driver. Calls
 through a native object returned for a vendor interface can bypass observation.
 
+## Hibernate with HikariCP
+
+Put `io.github.icher-g:inspectsql-jdbc` and your database's JDBC driver on the
+runtime classpath. Set the pool's JDBC URL to use the `jdbc:inspectsql:` prefix.
+InspectSQL then observes Hibernate's executed SQL, including JDBC batches.
+
+For a Hibernate-managed pool, add `org.hibernate.orm:hibernate-hikaricp` at
+the same version as Hibernate ORM. Use the following settings alongside your
+database credentials. [Hibernate modules](https://hibernate.org/orm/releases/6.6/)
+· [Hibernate HikariCP configuration](https://docs.hibernate.org/orm/6.6/userguide/html_single/#database-access-hikaricp)
+
+```properties
+hibernate.connection.url=jdbc:inspectsql:postgresql://localhost:5432/app
+hibernate.connection.driver_class=io.github.icherg.inspectsql.jdbc.InspectSqlDriver
+hibernate.hikari.maximumPoolSize=10
+```
+
+For Spring Boot's auto-configured pool, use the same values in
+`spring.datasource.url` and `spring.datasource.driver-class-name`.
+[Spring Boot data source configuration](https://docs.spring.io/spring-boot/reference/data/sql.html#data.sql.datasource)
+
+If the application creates its own `HikariDataSource`, set `jdbcUrl` and
+`driverClassName` on its `HikariConfig` and pass the pool to Hibernate through
+`hibernate.connection.datasource`. Configure a JNDI pool at its source. A vendor
+data source that creates connections directly needs separate wrapping.
+[Hibernate data source configuration](https://docs.hibernate.org/orm/6.6/userguide/html_single/#database-access-datasource)
+
+InspectSQL writes a text report on graceful JVM shutdown by default. The
+same reporting settings apply to Hibernate workloads.
+[Report settings](docs/first-release-design.md#deployment-configuration)
+
 ## Build
 
 Requires JDK 21 and Maven 3.9 or newer:
@@ -256,12 +287,12 @@ inspect the diagnostic log. Use `mvn -Ppostgresql-it verify` for the opt-in
 - `inspectsql-core`: processing, SQM analysis, diagnostics, aggregation, and snapshots.
 - `inspectsql-jdbc`: JDBC driver integration and internal JDBC wrappers, depending on core.
 - `inspectsql-simulator`: runnable JDBC workload for manual testing.
-- `inspectsql-it`: real PostgreSQL tests, enabled by the `postgresql-it` profile.
+- `inspectsql-it`: Hibernate and HikariCP coverage on H2 and opt-in PostgreSQL tests.
 - [First-release design](docs/first-release-design.md): scope, architecture, milestones, and release gates.
 - [First-release user stories on GitHub](https://github.com/icher-g/inspect-sql/issues) with acceptance criteria for each milestone.
 
 The first release is tested end to end with PostgreSQL. The `jdbc:inspectsql:`
 prefix delegates to the driver named in the rest of the URL. Analysis uses the
-matching SQM dialect when available and ANSI otherwise. Framework integrations,
+matching SQM dialect when available and ANSI otherwise. Framework-specific adapters,
 live dashboards, N+1 detection, percentiles, and SQL rewriting are outside the
 first release scope.
