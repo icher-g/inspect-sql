@@ -5,7 +5,6 @@ import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryRenderer;
 import io.github.icherg.inspectsql.core.analysis.Renderers;
 import io.github.icherg.inspectsql.core.analysis.StructureCollector;
-import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
@@ -140,8 +139,7 @@ class PreparedQueryPostgresqlIT {
         properties.setProperty("password", POSTGRES.getPassword());
         // Use individual Simple Query messages so an earlier entry can commit before a later entry fails.
         properties.setProperty("preferQueryMode", "simple");
-        try (var monitor = QueryMonitor.withEvents(new ObservationLog(UUID.randomUUID(), null, Path.of("jdbc-observation-it.log")),
-                analyzer, Configuration.defaults().getEventLimits());
+        try (var monitor = QueryMonitor.builder(new ObservationLog(UUID.randomUUID(), null, Path.of("jdbc-observation-it.log")), analyzer).build();
              var connection = ObservedConnection.wrap(DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties),
                  monitor);
              var statement = connection.createStatement()) {
@@ -250,8 +248,7 @@ class PreparedQueryPostgresqlIT {
         properties.setProperty("user", POSTGRES.getUsername());
         properties.setProperty("password", POSTGRES.getPassword());
         properties.setProperty("reWriteBatchedInserts", "true");
-        try (var monitor = QueryMonitor.withEvents(new ObservationLog(UUID.randomUUID(), null, Path.of("jdbc-batch-rewrite-it.log")),
-                analyzer, Configuration.defaults().getEventLimits());
+        try (var monitor = QueryMonitor.builder(new ObservationLog(UUID.randomUUID(), null, Path.of("jdbc-batch-rewrite-it.log")), analyzer).build();
              var connection = ObservedConnection.wrap(DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties),
                  monitor);
              var statement = connection.createStatement();

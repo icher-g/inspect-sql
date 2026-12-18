@@ -10,7 +10,7 @@
 private QueryMonitor(
     ObservationLog diagnostics,
     SqlAnalyzer analyzer,
-    Limits observationLimits,
+    ObservationLimits observationLimits,
     EventLimits notableEventLimits,
     @Nullable EventLogger notableExecutionLogger,
     Duration shutdownTimeout,

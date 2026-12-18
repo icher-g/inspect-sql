@@ -1,6 +1,7 @@
 package io.github.icherg.inspectsql.core.configuration;
 
-import io.github.icherg.inspectsql.core.observation.QueryMonitor.EventLimits;
+import io.github.icherg.inspectsql.core.observation.EventLimits;
+import io.github.icherg.inspectsql.core.observation.ObservationLimits;
 import org.jspecify.annotations.Nullable;
 
 import java.nio.file.Path;
@@ -21,19 +22,44 @@ public final class Configuration {
     public static final String REPORT_DESTINATION_PROPERTY = REPORT_PREFIX + "destination";
     public static final String REPORT_FILE_PROPERTY = REPORT_PREFIX + "file";
     public static final String REPORT_FORMAT_PROPERTY = REPORT_PREFIX + "format";
+    public static final String OBSERVATION_PREFIX = PREFIX + "observation.";
     public static final String EVENTS_PREFIX = PREFIX + "events.";
     public static final String INSPECTORS = PREFIX + "inspectors";
     public static final String STRUCTURE_PREFIX = INSPECTORS + "." + STRUCTURAL_INSPECTOR_ID + ".";
 
     private static final int DEFAULT_REPORT_MAX_SQL_CHARACTERS = 64 * 1024;
+    private static final Duration MAX_NANOSECOND_DURATION = Duration.ofNanos(Long.MAX_VALUE);
+    private static final ObservationLimits DEFAULT_OBSERVATION_LIMITS = new ObservationLimits(256, 1024, Duration.ofSeconds(5), 128 * 1024, 4096, 256, 64);
     private static final EventLimits DEFAULT_EVENT_LIMITS = new EventLimits(100, Duration.ofSeconds(1));
     private static final Configuration DEFAULTS = new Configuration(Map.of());
     private final Map<String, String> properties;
+    private final ObservationLimits observationLimits;
+    private final @Nullable String observationLimitsError;
     private final EventLimits eventLimits;
     private final @Nullable String eventLimitsError;
 
     private Configuration(Map<String, String> properties) {
         this.properties = Map.copyOf(properties);
+        var defaults = DEFAULT_OBSERVATION_LIMITS;
+        ObservationLimits observation;
+        String observationError = null;
+        try {
+            observation = new ObservationLimits(
+                integerProperty(OBSERVATION_PREFIX + "queue-capacity", 1, defaults.queueCapacity()),
+                integerProperty(OBSERVATION_PREFIX + "max-query-groups", 1, defaults.maxQueryGroups()),
+                durationProperty(OBSERVATION_PREFIX + "shutdown-timeout", defaults.shutdownTimeout()),
+                integerProperty(OBSERVATION_PREFIX + "max-sql-characters", 1, defaults.maxSqlCharacters()),
+                integerProperty(OBSERVATION_PREFIX + "max-cached-sql-characters", 1, defaults.maxCachedSqlCharacters()),
+                integerProperty(OBSERVATION_PREFIX + "max-cache-entries", 0, defaults.maxCacheEntries()),
+                integerProperty(OBSERVATION_PREFIX + "max-inspections-per-pattern", 1, defaults.maxInspectionsPerPattern())
+            );
+        } catch (InvalidSetting e) {
+            observation = defaults;
+            observationError = e.getMessage();
+        }
+        this.observationLimits = observation;
+        this.observationLimitsError = observationError;
+
         EventLimits limits;
         String error = null;
         try {
@@ -81,8 +107,8 @@ public final class Configuration {
         }
     }
 
-    public boolean hasReportOverrides() {
-        return properties.keySet().stream().anyMatch(key -> key.startsWith(REPORT_PREFIX));
+    public static boolean isPositiveNanosecondDuration(@Nullable Duration duration) {
+        return duration != null && !duration.isNegative() && !duration.isZero() && duration.compareTo(MAX_NANOSECOND_DURATION) <= 0;
     }
 
     public boolean isReportEnabled() {
@@ -165,7 +191,20 @@ public final class Configuration {
         return value == null || value.isBlank() ? null : Path.of(value);
     }
 
-    /** Supplies the configured event limits, falling back to defaults for an invalid pair. */
+    /**
+     * Supplies the observation limits, falling back to defaults if a setting is invalid.
+     */
+    public ObservationLimits getObservationLimits() {
+        return observationLimits;
+    }
+
+    public @Nullable String getObservationLimitsError() {
+        return observationLimitsError;
+    }
+
+    /**
+     * Supplies the configured event limits, falling back to defaults for an invalid pair.
+     */
     public EventLimits getEventLimits() {
         return eventLimits;
     }
@@ -230,7 +269,7 @@ public final class Configuration {
     private Duration durationProperty(String key, Duration fallback) {
         return read(key, "must be a positive ISO-8601 duration that fits in a 64-bit nanosecond count", value -> {
             var duration = Duration.parse(value.strip());
-            if (duration.toNanos() <= 0) {
+            if (!isPositiveNanosecondDuration(duration)) {
                 throw new IllegalArgumentException();
             }
             return duration;

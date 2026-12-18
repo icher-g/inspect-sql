@@ -16,14 +16,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Locale;
-import java.util.Objects;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -34,7 +31,7 @@ import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
  * Serializes scheduled and final publications for one driver runtime.
  */
 final class RuntimeReporter {
-    private static final Object STANDARD_STREAM_REPORT_LOCK = new Object();
+    private static final ReentrantLock STREAM_REPORT_LOCK = new ReentrantLock();
 
     private final Configuration configuration;
     private final Supplier<List<QuerySnapshot>> snapshots;
@@ -87,12 +84,20 @@ final class RuntimeReporter {
 
     private static void writeStream(PrintStream stream, InspectWriter writer, QueryReport[] reports) throws IOException {
         // Serialize InspectSQL reports across runtimes as each report is written in chunks.
-        synchronized (STANDARD_STREAM_REPORT_LOCK) {
+        try {
+            STREAM_REPORT_LOCK.lockInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Report publication interrupted");
+        }
+        try {
             checkInterrupted();
             writer.write(stream, reports);
             if (stream.checkError()) {
                 throw new IOException("Could not write report to standard stream");
             }
+        } finally {
+            STREAM_REPORT_LOCK.unlock();
         }
     }
 
@@ -114,6 +119,18 @@ final class RuntimeReporter {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedIOException("Report publication interrupted");
         }
+    }
+
+    private static QueryReport limitPatterns(QueryReport report, int limit) {
+        if (report.patterns().size() <= limit) {
+            return report;
+        }
+        var ids = report.patterns().stream()
+            .sorted(Comparator.comparingLong((QueryReport.PatternDetail pattern) -> pattern.statistics().totalNanos()).reversed().thenComparing(QueryReport.PatternDetail::patternId))
+            .limit(limit)
+            .map(QueryReport.PatternDetail::patternId)
+            .collect(Collectors.toSet());
+        return report.filterPatterns(pattern -> ids.contains(pattern.patternId()));
     }
 
     synchronized void stopPeriodic() {
@@ -209,17 +226,6 @@ final class RuntimeReporter {
         } catch (IOException | RuntimeException | LinkageError e) {
             diagnostics.recordFailure(operation, e);
         }
-    }
-
-    private static QueryReport limitPatterns(QueryReport report, int limit) {
-        if (report.patterns().size() <= limit) {
-            return report;
-        }
-        var ids = report.patterns().stream()
-            .sorted(Comparator.comparingLong((QueryReport.PatternDetail pattern) -> pattern.statistics().totalNanos())
-                .reversed().thenComparing(QueryReport.PatternDetail::patternId))
-            .limit(limit).map(QueryReport.PatternDetail::patternId).collect(Collectors.toSet());
-        return report.filterPatterns(pattern -> ids.contains(pattern.patternId()));
     }
 
     /**

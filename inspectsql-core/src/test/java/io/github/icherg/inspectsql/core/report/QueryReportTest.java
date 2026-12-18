@@ -3,7 +3,9 @@ package io.github.icherg.inspectsql.core.report;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import io.github.icherg.inspectsql.core.analysis.*;
 import io.github.icherg.inspectsql.core.configuration.Configuration;
+import io.github.icherg.inspectsql.core.observation.EventLimits;
 import io.github.icherg.inspectsql.core.observation.ExecutionDetails;
+import io.github.icherg.inspectsql.core.observation.ObservationLimits;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
@@ -34,7 +36,6 @@ class QueryReportTest {
     private static final QueryRenderer RENDERER =
         new QueryRenderer(new Renderers(Map.of(SqlDialectId.POSTGRESQL, PostgresDialect::new)));
     private static final int SQL_LIMIT = Configuration.defaults().getReportMaxSqlCharacters();
-    private static final QueryMonitor.EventLimits EVENT_LIMITS = Configuration.defaults().getEventLimits();
     private static final ExecutionDetails QUERY_DETAILS =
         new ExecutionDetails(ExecutionDetails.Kind.QUERY, null, null, 0, UpdateCounts.NONE);
 
@@ -42,7 +43,7 @@ class QueryReportTest {
     void streamsLargeSqlWhenDisplayLimitIsRaisedOrDisabled(@TempDir Path directory) throws IOException {
         var analyzer = new QueryAnalyzer(POSTGRES, PARSERS);
         var alias = "long_identifier_".repeat(5_000);
-        try (var monitor = QueryMonitor.withEvents(log(null, directory.resolve("diagnostics.log")), analyzer, EVENT_LIMITS)) {
+        try (var monitor = QueryMonitor.builder(log(null, directory.resolve("diagnostics.log")), analyzer).build()) {
             assertTrue(monitor.recordExecution("SELECT 'private_literal_marker' AS \"" + alias + "\"", 10, false, QUERY_DETAILS));
             monitor.closeWithin(Duration.ofSeconds(5));
             var snapshot = monitor.snapshot();
@@ -92,11 +93,10 @@ class QueryReportTest {
         var mysql = new QueryAnalyzer(new DialectProfile(SqlDialectId.MYSQL, "8.0"),
             new Parsers(Map.of(SqlDialectId.MYSQL, MySqlSpecs::new)));
         var renderer = new QueryRenderer(new Renderers(Map.of(SqlDialectId.MYSQL, MySqlDialect::new)));
-        var limits = new QueryMonitor.Limits(10, 1, Duration.ofSeconds(5));
-        var eventLimits = new QueryMonitor.EventLimits(3, Duration.ofNanos(10));
+        var limits = new ObservationLimits(10, 1, Duration.ofSeconds(5));
+        var eventLimits = new EventLimits(3, Duration.ofNanos(10));
         var hinted = "SELECT /*+ MAX_EXECUTION_TIME(837461) */ id FROM orders WHERE code = 'unique_literal_marker'";
-        try (var monitor = new QueryMonitor(log("mysql", directory.resolve("mysql.log")), mysql,
-                limits, eventLimits)) {
+        try (var monitor = QueryMonitor.builder(log("mysql", directory.resolve("mysql.log")), mysql).observationLimits(limits).eventLimits(eventLimits).build()) {
             var failed = new ExecutionDetails(ExecutionDetails.Kind.QUERY, "22P02", 17, 0, UpdateCounts.NONE);
             var invalidState = new ExecutionDetails(ExecutionDetails.Kind.QUERY, "<script>driver_marker</script>",
                 null, 0, UpdateCounts.NONE);
@@ -156,8 +156,8 @@ class QueryReportTest {
         var tuned = analyzer(tunedConfig);
         var explicit = "SELECT a.id FROM orders a CROSS JOIN customers b WHERE a.id IN (12345, 67890)";
         var implicit = "SELECT a.id FROM orders a, customers b WHERE a.id IN (23456, 78901)";
-        try (var writer = QueryMonitor.withEvents(log("writer", directory.resolve("writer.log")), tuned, EVENT_LIMITS);
-             var reader = QueryMonitor.withEvents(log("reader", directory.resolve("reader.log")), defaults, EVENT_LIMITS)) {
+        try (var writer = QueryMonitor.builder(log("writer", directory.resolve("writer.log")), tuned).cacheAnalysis(true).build();
+             var reader = QueryMonitor.builder(log("reader", directory.resolve("reader.log")), defaults).cacheAnalysis(true).build()) {
             var initialRevision = writer.snapshot().analysisRevision();
             assertNotNull(initialRevision);
             assertTrue(writer.recordExecution(explicit, 1_500_000, false, QUERY_DETAILS));
@@ -290,7 +290,7 @@ class QueryReportTest {
     @Test
     void keepsReadableSqlAndStructureWhenThereAreZeroFindings(@TempDir Path directory) throws IOException {
         var analyzer = analyzer(Configuration.defaults());
-        try (var monitor = QueryMonitor.withEvents(log("postgresql", directory.resolve("postgresql.log")), analyzer, EVENT_LIMITS)) {
+        try (var monitor = QueryMonitor.builder(log("postgresql", directory.resolve("postgresql.log")), analyzer).build()) {
             assertTrue(monitor.recordExecution("""
                 WITH recent AS (SELECT id FROM sales.orders)
                 SELECT COUNT(*) FROM recent AS r JOIN sales.customers c ON c.id = r.id

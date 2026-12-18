@@ -2,11 +2,12 @@ package io.github.icherg.inspectsql.jdbc;
 
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
-import io.github.icherg.inspectsql.core.configuration.Configuration;
+import io.github.icherg.inspectsql.core.observation.ObservationLimits;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot.Delivery;
 import io.github.icherg.inspectsql.core.observation.UpdateCounts;
+import org.h2.jdbcx.JdbcConnectionPool;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Test;
@@ -19,6 +20,7 @@ import java.nio.file.Path;
 import java.sql.BatchUpdateException;
 import java.sql.CallableStatement;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -82,6 +84,70 @@ class ObservedConnectionTest {
             var stats = monitor.snapshot().unavailable().get(reason);
             assertEquals(3, stats.executions());
             assertEquals(2, stats.failures());
+        }
+    }
+
+    @Test
+    void oversizedSqlStillExecutesThroughBothStatementPaths() throws Exception {
+        var oversized = "SELECT 42 /* " + "private_marker".repeat(10_000) + " */";
+        var analysisCalls = new AtomicInteger();
+        try (var monitor = monitor(sql -> {
+            analysisCalls.incrementAndGet();
+            return new QueryAnalysis.Unavailable(QueryAnalysis.Reason.UNSUPPORTED_SQL);
+        });
+             var observed = ObservedConnection.wrap(DriverManager.getConnection("jdbc:h2:mem:oversized"), monitor);
+             var direct = observed.createStatement();
+             var prepared = observed.prepareStatement(oversized)) {
+            assertScalar(direct.executeQuery(oversized), 42);
+            assertScalar(prepared.executeQuery(), 42);
+            assertScalar(direct.executeQuery("SELECT 43"), 43);
+            monitor.close();
+
+            assertEquals(1, analysisCalls.get());
+            var snapshot = monitor.snapshot();
+            assertEquals(new Delivery(3, 3, 0, 0), snapshot.delivery());
+            assertEquals(2, snapshot.unavailable().get(QueryAnalysis.Reason.SQL_TOO_LARGE).executions());
+            assertEquals(0, snapshot.unavailable().get(QueryAnalysis.Reason.SQL_TOO_LARGE).failures());
+            assertTrue(snapshot.catalog().isEmpty());
+        }
+    }
+
+    @Test
+    void analyzerFailureAndMonitorShutdownLeaveDataSourceOwnedByApplication() throws Exception {
+        var pool = JdbcConnectionPool.create("jdbc:h2:mem:pool_ownership", "sa", "");
+        try {
+            try (var monitor = monitor(sql -> {
+                if ("SELECT 41".equals(sql)) {
+                    throw new NoClassDefFoundError("analysis dependency");
+                }
+                return new QueryAnalysis.Unavailable(QueryAnalysis.Reason.UNSUPPORTED_SQL);
+            });
+                 var connection = ObservedConnection.wrap(pool.getConnection(), monitor);
+                 var statement = connection.createStatement()) {
+                assertScalar(statement.executeQuery("SELECT 41"), 41);
+                assertScalar(statement.executeQuery("SELECT 42"), 42);
+                monitor.close();
+                monitor.close();
+
+                var snapshot = monitor.snapshot();
+                assertEquals(new Delivery(2, 2, 0, 0), snapshot.delivery());
+                assertEquals(1, snapshot.unavailable().get(QueryAnalysis.Reason.ANALYSIS_FAILED).successes());
+                assertEquals(1, snapshot.unavailable().get(QueryAnalysis.Reason.UNSUPPORTED_SQL).successes());
+                assertFalse(connection.isClosed());
+                assertScalar(statement.executeQuery("SELECT 43"), 43);
+                try (var freshConnection = pool.getConnection(); var freshStatement = freshConnection.createStatement()) {
+                    assertScalar(freshStatement.executeQuery("SELECT 44"), 44);
+                }
+            }
+        } finally {
+            pool.dispose();
+        }
+    }
+
+    private static void assertScalar(ResultSet rows, int expected) throws SQLException {
+        try (rows) {
+            assertTrue(rows.next());
+            assertEquals(expected, rows.getInt(1));
         }
     }
 
@@ -375,7 +441,10 @@ class ObservedConnectionTest {
     void disabledMonitorReturnsTheDriverConnectionAndLogsTheError() throws Exception {
         var connection = stub(Connection.class, (proxy, method, args) -> null);
         var log = logDirectory.resolve("diagnostics.log");
-        try (var monitor = monitor(null)) {
+        var diagnostics = new ObservationLog(UUID.randomUUID(), null, log);
+        var limits = new ObservationLimits(0, 1, Duration.ofSeconds(5));
+        SqlAnalyzer analyzer = sql -> new QueryAnalysis.Unavailable(QueryAnalysis.Reason.UNSUPPORTED_SQL);
+        try (var monitor = QueryMonitor.builder(diagnostics, analyzer).observationLimits(limits).build()) {
             assertSame(connection, ObservedConnection.wrap(connection, monitor));
         }
         assertTrue(Files.readString(log).contains("ERROR INVALID_CONFIGURATION"));
@@ -383,7 +452,7 @@ class ObservedConnectionTest {
 
     private QueryMonitor monitor(SqlAnalyzer analyzer) {
         var log = new ObservationLog(UUID.randomUUID(), null, logDirectory.resolve("diagnostics.log"));
-        return QueryMonitor.withEvents(log, analyzer, Configuration.defaults().getEventLimits());
+        return QueryMonitor.builder(log, analyzer).build();
     }
 
     private static Connection connectionFor(Statement statement, PreparedStatement prepared) {

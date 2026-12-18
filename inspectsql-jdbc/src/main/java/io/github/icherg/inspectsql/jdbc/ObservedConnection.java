@@ -5,6 +5,7 @@ import io.github.icherg.inspectsql.core.observation.ExecutionDetails.Kind;
 import io.github.icherg.inspectsql.core.observation.ObservationLog.Failure;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.UpdateCounts;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
@@ -101,17 +102,19 @@ final class ObservedConnection {
         private final Connection connection;
         private final Connection driverConnection;
         private final QueryMonitor monitor;
-        private final String preparedSql;
+        private final @Nullable String preparedSql;
+        private final boolean oversizedPreparedSql;
         private final List<WrappedResult> results = new ArrayList<>();
         private long batchEntries;
         private boolean batchHasExplicitSql;
 
-        private StatementHandler(Statement delegate, Connection connection, Connection driverConnection, QueryMonitor monitor, String preparedSql) {
+        private StatementHandler(Statement delegate, Connection connection, Connection driverConnection, QueryMonitor monitor, @Nullable String preparedSql) {
             this.delegate = delegate;
             this.connection = connection;
             this.driverConnection = driverConnection;
             this.monitor = monitor;
-            this.preparedSql = preparedSql;
+            this.oversizedPreparedSql = monitor.exceedsSqlLimit(preparedSql);
+            this.preparedSql = oversizedPreparedSql ? null : preparedSql;
         }
 
         @Override
@@ -147,13 +150,18 @@ final class ObservedConnection {
         private Object execute(Method method, Object[] args, Kind kind) throws Throwable {
             long entries = kind.isBatch() ? batchEntries : 0;
             String sql = preparedSql;
+            boolean oversized = oversizedPreparedSql;
             if (kind.isBatch()) {
-                sql = batchHasExplicitSql ? null : preparedSql;
+                if (batchHasExplicitSql) {
+                    sql = null;
+                    oversized = false;
+                }
                 resetBatch();
             }
             else
                 if (method.getParameterCount() > 0) {
                     sql = (String) args[0];
+                    oversized = false;
                 }
 
             Object result;
@@ -163,10 +171,10 @@ final class ObservedConnection {
             } catch (VirtualMachineError fatal) {
                 throw fatal;
             } catch (Throwable failure) {
-                record(sql, kind, System.nanoTime() - start, entries, null, failure);
+                record(sql, oversized, kind, System.nanoTime() - start, entries, null, failure);
                 throw failure;
             }
-            record(sql, kind, System.nanoTime() - start, entries, result, null);
+            record(sql, oversized, kind, System.nanoTime() - start, entries, result, null);
             return result;
         }
 
@@ -175,7 +183,7 @@ final class ObservedConnection {
             batchHasExplicitSql = false;
         }
 
-        private void record(String sql, Kind kind, long elapsed, long entries, Object result, Throwable failure) {
+        private void record(@Nullable String sql, boolean oversized, Kind kind, long elapsed, long entries, @Nullable Object result, @Nullable Throwable failure) {
             try {
                 SQLException sqlFailure = failure instanceof SQLException error ? error : null;
                 if (kind.isBatch() && failure instanceof BatchUpdateException batchFailure) {
@@ -197,7 +205,11 @@ final class ObservedConnection {
                         }
                 var details = new ExecutionDetails(kind, sqlFailure == null ? null : sqlFailure.getSQLState(),
                     sqlFailure == null ? null : sqlFailure.getErrorCode(), entries, counts);
-                monitor.recordExecution(sql, elapsed, failure != null, details);
+                if (oversized) {
+                    monitor.recordOversizedExecution(elapsed, failure != null, details);
+                } else {
+                    monitor.recordExecution(sql, elapsed, failure != null, details);
+                }
             } catch (RuntimeException e) {
                 monitor.recordFailure(Failure.CAPTURE_EXECUTION, e);
             }

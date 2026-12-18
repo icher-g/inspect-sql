@@ -37,6 +37,11 @@ public final class StructuralQueryInspector implements QueryInspector {
     }
 
     @Override
+    public boolean supportsNormalizedStatement() {
+        return true;
+    }
+
+    @Override
     public List<InspectionResult> inspect(Statement statement) {
         if (!wildcardProjection && !rowMultiplication && !largeInList) {
             return List.of();
