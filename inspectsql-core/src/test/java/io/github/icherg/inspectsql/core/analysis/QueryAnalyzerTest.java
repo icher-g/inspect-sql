@@ -1,7 +1,9 @@
 package io.github.icherg.inspectsql.core.analysis;
 
 import io.github.icherg.inspectsql.core.configuration.Configuration;
+import io.sqm.core.AnonymousParamExpr;
 import io.sqm.core.InsertStatement;
+import io.sqm.core.LiteralExpr;
 import io.sqm.core.QualifiedStarSelectItem;
 import io.sqm.core.SelectQuery;
 import io.sqm.core.StarSelectItem;
@@ -139,6 +141,46 @@ class QueryAnalyzerTest {
         original.set(null);
         assertEquals(new QueryAnalysis.Unavailable(UNSUPPORTED_SQL), inspectingAnalyzer.analyze("SELECT 'unterminated"));
         assertNull(original.get());
+    }
+
+    @Test
+    void reusesSuccessfulNormalizedFindingsAcrossLiteralsAndRetriesFailedInspections() {
+        var parserRequests = new AtomicInteger();
+        var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, () -> {
+            parserRequests.incrementAndGet();
+            return new PostgresSpecs();
+        }));
+        var originalValues = new StructureCollector(List.of(new CounterCollector("large", node ->
+            node instanceof LiteralExpr literal && literal.value() instanceof Number number && number.longValue() > 50)));
+        var parameters = new StructureCollector(List.of(new CounterCollector("parameters", AnonymousParamExpr.class::isInstance)));
+        var original = new TestInspector("original", statement -> List.of(
+            new InspectionResult("large-literal", Map.of("present", originalValues.collect(statement).get("large") > 0), InspectionResult.Severity.INFO, null, "", "")));
+        var normalizedCalls = new AtomicInteger();
+        var normalized = new TestInspector("normalized", statement -> {
+            if (normalizedCalls.incrementAndGet() == 1) {
+                throw new IllegalStateException("Temporary inspection failure");
+            }
+            return List.of(new InspectionResult("parameters", parameters.collect(statement), InspectionResult.Severity.INFO, null, "", ""));
+        }, true);
+        var cachedAnalyzer = new QueryAnalyzer(POSTGRES, parsers, List.of(original, normalized))
+            .withCache(2, 100, () -> fail("Unexpected eviction"));
+
+        var first = assertInstanceOf(QueryAnalysis.Available.class, cachedAnalyzer.analyze("SELECT 10"));
+        var second = assertInstanceOf(QueryAnalysis.Available.class, cachedAnalyzer.analyze("SELECT 90"));
+        var third = assertInstanceOf(QueryAnalysis.Available.class, cachedAnalyzer.analyze("SELECT 20"));
+
+        assertEquals(3, parserRequests.get());
+        assertEquals(2, normalizedCalls.get());
+        assertEquals(first.pattern().id(), second.pattern().id());
+        assertEquals(first.pattern().id(), third.pattern().id());
+        assertEquals(1, first.inspectorFailures());
+        assertEquals(0, second.inspectorFailures());
+        assertEquals(0, third.inspectorFailures());
+        assertEquals(Map.of("present", false), first.inspections().getFirst().result().evidence());
+        assertEquals(Map.of("present", true), second.inspections().getFirst().result().evidence());
+        assertEquals(first.inspections().getFirst(), third.inspections().getFirst());
+        assertEquals(Map.of("parameters", 1L), second.inspections().getLast().result().evidence());
+        assertEquals(second.inspections().getLast(), third.inspections().getLast());
     }
 
     @Test
@@ -385,7 +427,11 @@ class QueryAnalyzerTest {
         return renderer.render(pattern).orElseThrow();
     }
 
-    private record TestInspector(String id, Function<Statement, List<InspectionResult>> test) implements QueryInspector {
+    private record TestInspector(String id, Function<Statement, List<InspectionResult>> test, boolean supportsNormalizedStatement) implements QueryInspector {
+        private TestInspector(String id, Function<Statement, List<InspectionResult>> test) {
+            this(id, test, false);
+        }
+
         @Override
         public List<InspectionResult> inspect(Statement statement) {
             return test.apply(statement);

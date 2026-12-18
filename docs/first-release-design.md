@@ -68,7 +68,9 @@ Application or pool -> InspectSQL JDBC driver -> connection/statement -> Postgre
                                       |
                                   one worker
                                       |
-                           SQM analysis/cache lookup
+                             SQM parse and normalize
+                                      |
+                             inspection and pattern cache
                                       |
                       query catalog + source statistics
                               + notable events
@@ -107,7 +109,9 @@ monitor and analyzer. The supported SQM profiles are PostgreSQL, MySQL, Oracle,
 and SQL Server. Unknown dialects use ANSI analysis with their own monitors.
 Directly constructed vendor DataSources need their own wiring. Each monitor
 starts on its first observed connection. The driver stops all monitors on
-deregistration or JVM shutdown.
+deregistration or JVM shutdown. If analyzer initialization fails, the driver
+logs the error and returns the native connection. A later connection can retry
+initialization for that source.
 
 An event contains SQL where available, source ID, completion time,
 execution kind, elapsed duration, outcome, optional SQLState/vendor code, and update-count
@@ -159,10 +163,11 @@ Normalized SQL can still reveal identifiers. Configured capture limits apply
 before the analyzer runs.
 
 Each monitor calls one `SqlAnalyzer`. `QueryAnalyzer` receives its inspectors
-as a list. It parses once, derives the normalized
-pattern, and passes the original read-only SQM statement to each configured
-`QueryInspector`. Each returns zero or more results with a
-stable code and safe scalar evidence. `QueryAnalysis.Available` carries each
+as a list. It parses each statement and derives its normalized pattern.
+Inspectors that opt in to normalized statements receive that pattern's SQM tree.
+Other inspectors receive the original read-only tree for the current execution.
+Each returns zero or more results with a stable code and safe scalar evidence.
+`QueryAnalysis.Available` carries each
 result with its inspector ID. The monitor counts the executions in which each
 distinct result appeared. Results with different evidence can share a pattern
 ID and keep separate counts. The snapshot retains the first 64 distinct results
@@ -192,10 +197,16 @@ SQL and an SQM structural summary, including for patterns with zero findings.
 The text view shows normalized SQL, execution counts, JDBC call timings, and
 findings. The report data model exposes the structural summary.
 
-Use bounded cache entries keyed by SQL plus analysis configuration. Cache
-unsupported results too, subject to the same bounds. Retain normalized SQM trees
-and findings for catalog entries. Raw SQL cache entries require an explicit
-retention limit because they may contain sensitive values.
+The JDBC analysis worker uses a least-recently-used inspection cache per
+source and configuration. It looks up results by pattern ID after parsing and
+normalization, so literal variants reuse findings from inspectors that accept
+normalized statements. The default cache holds findings for up to 256 patterns
+and accepts SQL up to 4,096 UTF-16 code units. It stores pattern IDs and
+successful inspector results. Parsing failures have no pattern ID, and failed
+inspections retry on the next execution. Diagnostics count evictions.
+SQL longer than the configured input limit, 131,072 UTF-16 code units by default,
+is grouped under `SQL_TOO_LARGE` without
+retaining the text for analysis.
 
 For unsupported, oversized, or failed analysis, aggregate timing and outcome by
 source and bounded analysis status. These categories have no pattern ID.
@@ -215,8 +226,8 @@ statistics and event histories. The three datasets live in bounded
 memory and are published together in one snapshot. Separate on-disk datasets and
 historical storage can follow when needed.
 
-In the prepared-query checkpoint, each `QueryMonitor` owns its source's catalog
-and statistics. It retains the first groups that fit its configured cap and
+Each `QueryMonitor` owns its source's catalog and statistics. It retains the
+first groups that fit its configured cap and
 aggregates later groups into one overflow total. It exposes immutable snapshots
 with accepted, processed, dropped, and abandoned counts. Drop and overflow counts
 cover different stages. A processed execution can contribute to overflow when
@@ -225,12 +236,9 @@ the catalog is full.
 ### Aggregation
 
 One worker owns mutable query statistics. Snapshots are immutable and safe for
-other threads. Initially use lifetime statistics for currently retained groups,
-with first/last observation timestamps; no rolling windows or misleading
-whole-process totals after eviction. Apply maximum catalog and statistics sizes
-and idle retention. When a group is evicted, release catalog entries that have
-no remaining references in retained statistics or events. Expose evictions and
-an explicitly labeled overflow category for observations without retained detail.
+other threads. Lifetime statistics carry first and last observation timestamps
+for retained groups. Report coverage includes observations counted as overflow
+without individual pattern details.
 
 Report execution count, success/failure count, elapsed total/min/max/average,
 and available update counts. A batch invocation counts as one timed execution;
@@ -293,12 +301,12 @@ no findings:
 For DML, include the target relation, assignment column names, source-query shape,
 and RETURNING structure where supported, without retaining assigned literal values.
 The summary is a bounded InspectSQL projection of SQM, not a public SQM AST dump.
-Normalize a copy for display; analyzers can inspect the original parsed model
-transiently to recognize literal-dependent patterns, emitting only safe evidence.
+Use the normalized tree for display and structure-only inspection.
+Literal-dependent inspectors use the original parsed model transiently and emit
+safe evidence.
 For example, a future leading-wildcard rule can report a boolean property without
-retaining the matched string. When variants grouped under one fingerprint produce
-different findings, retain per-finding observed occurrence counts, not only the
-first cached result. Normalization must not erase diagnostic evidence.
+retaining the matched string. Variants grouped under one fingerprint can produce
+different findings. Reports count each finding's observed occurrences.
 
 Example pattern detail as rendered in a report:
 
@@ -395,6 +403,13 @@ The snapshot API supports application-controlled inspection and export.
 
 | JVM property | Default | Behavior |
 | --- | --- | --- |
+| `inspectsql.observation.queue-capacity` | `256` | Maximum queued observations per source. |
+| `inspectsql.observation.max-query-groups` | `1024` | Maximum patterns and statistics groups per source. |
+| `inspectsql.observation.shutdown-timeout` | `PT5S` | Positive ISO-8601 time budget for draining observations, final reporting, and diagnostics. |
+| `inspectsql.observation.max-sql-characters` | `131072` | Maximum SQL input size for analysis in UTF-16 code units. |
+| `inspectsql.observation.max-cached-sql-characters` | `4096` | Maximum SQL length eligible for caching, in UTF-16 code units. |
+| `inspectsql.observation.max-cache-entries` | `256` | Maximum patterns with cached inspector results per source. Set to `0` to disable caching. |
+| `inspectsql.observation.max-inspections-per-pattern` | `64` | Maximum distinct findings retained per pattern. |
 | `inspectsql.report.enabled` | `true` | Controls automatic output independently of observation. |
 | `inspectsql.report.destination` | `stdout` | Selects `stdout`, `stderr`, or `file`. |
 | `inspectsql.report.file` | Unset | Supplies the path for a file destination. Relative paths resolve from the process working directory. |
@@ -409,8 +424,9 @@ The snapshot API supports application-controlled inspection and export.
 | `inspectsql.events.log.enabled` | `false` | Enables SLF4J notable-event logs independently of event retention and automatic reporting. |
 | `inspectsql.events.log.max-per-minute` | `10` | A positive integer limits log records per rolling minute across all sources in the driver runtime. |
 
-Invalid event retention settings restore the default capacity and slow
-threshold. Invalid logging settings disable event logging. Both cases record
+An invalid observation setting restores the observation defaults and records
+`INVALID_OBSERVATION_CONFIGURATION`. Invalid event retention settings restore
+the default capacity and slow threshold. Invalid logging settings disable event logging. Both cases record
 `INVALID_EVENT_CONFIGURATION` with the property name and its validation requirement.
 
 The default opt-in URL produces a text report on graceful shutdown. A
@@ -598,8 +614,8 @@ queries are still running, and stop the simulator from the terminal.
 
 ### 6. Validate overload and prepare 0.1.0
 
-- Test queue saturation, distinct-SQL churn, cache/group eviction, reporter and
-  analyzer failures, shutdown deadlines, and submission/close races.
+- Test queue saturation, distinct-SQL churn, cache eviction, catalog overflow,
+  reporter and analyzer failures, shutdown deadlines, and submission/close races.
 - Benchmark wrapper-only overhead separately from full analysis throughput.
   Include repeated SQL, distinct SQL, and overload; record allocation, throughput,
   and latency distributions against an unwrapped baseline.
@@ -616,7 +632,7 @@ Done when the release gates below pass and a release artifact can be reproduced.
 - Statement behavior, exceptions, return values, and ownership survive wrapping.
 - No SQL parsing or diagnostics run on application execution threads.
 - Saturated submission does not wait for queue space; losses remain visible.
-- Queue, raw-SQL cache, catalog, statistics, findings, and notable events have
+- Queue, analysis cache, catalog, statistics, findings, and notable events have
   enforced limits.
 - Unsupported SQL retains basic execution observations without leaking its text.
 - Slow/failing reporters do not stall processing; analysis failures remain isolated.

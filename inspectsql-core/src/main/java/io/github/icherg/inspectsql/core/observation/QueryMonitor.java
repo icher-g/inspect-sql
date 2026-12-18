@@ -4,6 +4,7 @@ import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis.Reason;
 import io.github.icherg.inspectsql.core.analysis.QueryPattern;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
+import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog.Failure;
 import org.jspecify.annotations.Nullable;
 
@@ -17,13 +18,10 @@ import static io.github.icherg.inspectsql.core.observation.QuerySnapshot.*;
  * Analyzes one source's JDBC observations on a background worker.
  */
 public final class QueryMonitor implements AutoCloseable {
-    private static final Duration MAX_WAIT = Duration.ofNanos(Long.MAX_VALUE);
-    private static final Limits DEFAULT_LIMITS = new Limits(256, 1024, Duration.ofSeconds(5));
-    private static final int MAX_INSPECTIONS_PER_PATTERN = 64;
     private final UUID runtimeId;
     private final SqlAnalyzer analyzer;
     private final String analysisRevision;
-    private final Limits limits;
+    private final ObservationLimits limits;
     private final EventLimits eventLimits;
     private final @Nullable EventLogger eventLogger;
     private final Thread worker;
@@ -48,33 +46,27 @@ public final class QueryMonitor implements AutoCloseable {
     private long dropped;
     private long abandoned;
 
-    /**
-     * Uses the supplied diagnostics log and limits for a single analyzer.
-     * The monitor closes the diagnostics log when it stops.
-     */
-    public QueryMonitor(ObservationLog diagnostics, SqlAnalyzer analyzer, Limits limits, EventLimits eventLimits) {
-        this(diagnostics, analyzer, limits, eventLimits, null);
-    }
-
-    private QueryMonitor(ObservationLog diagnostics, SqlAnalyzer analyzer, Limits limits, EventLimits eventLimits, @Nullable EventLogger eventLogger) {
-        this.diagnostics = diagnostics;
+    private QueryMonitor(Builder builder) {
+        this.diagnostics = builder.diagnostics;
         this.runtimeId = diagnostics.runtimeId();
-        this.analyzer = analyzer;
+        this.analyzer = builder.analyzer;
         this.analysisRevision = analysisRevision(analyzer, diagnostics);
-        this.eventLimits = Objects.requireNonNull(eventLimits);
-        this.eventLogger = eventLogger;
-        if (analyzer == null || limits == null || !limits.isValid()) {
-            this.limits = DEFAULT_LIMITS;
+        this.eventLimits = builder.eventLimits;
+        this.eventLogger = builder.eventLogger;
+        var observationLimits = builder.observationLimits;
+        if (observationLimits == null || !observationLimits.isValid()) {
+            this.limits = Configuration.defaults().getObservationLimits();
             this.worker = null;
             accepting = false;
             stopped = true;
             diagnostics.record(ObservationLog.Code.INVALID_CONFIGURATION);
         }
         else {
-            this.limits = limits;
+            this.limits = observationLimits;
+            boolean cacheAnalysis = builder.cacheAnalysis;
             Thread started;
             try {
-                started = Thread.ofPlatform().daemon().name("inspectsql-" + runtimeId).start(this::runWorker);
+                started = Thread.ofPlatform().daemon().name("inspectsql-" + runtimeId).start(() -> runWorker(cacheAnalysis));
             } catch (RuntimeException e) {
                 started = null;
                 accepting = false;
@@ -85,23 +77,20 @@ public final class QueryMonitor implements AutoCloseable {
         }
     }
 
-    public static QueryMonitor withEvents(ObservationLog diagnostics, SqlAnalyzer analyzer, EventLimits eventLimits) {
-        return new QueryMonitor(diagnostics, analyzer, DEFAULT_LIMITS, eventLimits);
-    }
-
-    public static QueryMonitor withEvents(ObservationLog diagnostics, SqlAnalyzer analyzer, EventLimits eventLimits, @Nullable EventLogger eventLogger) {
-        return new QueryMonitor(diagnostics, analyzer, DEFAULT_LIMITS, eventLimits, eventLogger);
+    /**
+     * Configures a monitor that owns the supplied diagnostics log.
+     */
+    public static Builder builder(ObservationLog diagnostics, SqlAnalyzer analyzer) {
+        return new Builder(diagnostics, analyzer);
     }
 
     private static String analysisRevision(SqlAnalyzer analyzer, ObservationLog diagnostics) {
-        if (analyzer != null) {
-            try {
-                return analyzer.analysisRevision().filter(revision -> !revision.isBlank()).orElse(null);
-            } catch (RuntimeException | LinkageError e) {
-                diagnostics.recordFailure(Failure.READ_ANALYSIS_REVISION, e);
-            }
+        try {
+            return analyzer.analysisRevision().filter(revision -> !revision.isBlank()).orElse(null);
+        } catch (RuntimeException | LinkageError e) {
+            diagnostics.recordFailure(Failure.READ_ANALYSIS_REVISION, e);
+            return null;
         }
-        return null;
     }
 
     private static <K> Map<K, ExecutionStatistics> copyStatistics(Map<K, Statistics> source) {
@@ -126,7 +115,28 @@ public final class QueryMonitor implements AutoCloseable {
     /**
      * Offers an observation without waiting for queue space or running analysis on this thread.
      */
-    public boolean recordExecution(String sql, long elapsedNanos, boolean failed, ExecutionDetails details) {
+    public boolean recordExecution(@Nullable String sql, long elapsedNanos, boolean failed, ExecutionDetails details) {
+        if (exceedsSqlLimit(sql)) {
+            return recordOversizedExecution(elapsedNanos, failed, details);
+        }
+        return enqueue(sql, false, elapsedNanos, failed, details);
+    }
+
+    /**
+     * Checks whether the SQL is too large to retain for observation.
+     */
+    public boolean exceedsSqlLimit(@Nullable String sql) {
+        return sql != null && sql.length() > limits.maxSqlCharacters();
+    }
+
+    /**
+     * Records an oversized statement's JDBC outcome without retaining its text.
+     */
+    public boolean recordOversizedExecution(long elapsedNanos, boolean failed, ExecutionDetails details) {
+        return enqueue(null, true, elapsedNanos, failed, details);
+    }
+
+    private boolean enqueue(@Nullable String sql, boolean oversized, long elapsedNanos, boolean failed, ExecutionDetails details) {
         Objects.requireNonNull(details);
         synchronized (mailbox) {
             if (!accepting) {
@@ -143,7 +153,7 @@ public final class QueryMonitor implements AutoCloseable {
                 diagnostics.record(ObservationLog.Code.QUEUE_FULL);
                 return false;
             }
-            pending.addLast(new Observation(sql, elapsedNanos, failed, Instant.now(), details));
+            pending.addLast(new Observation(sql, oversized, elapsedNanos, failed, Instant.now(), details));
             accepted++;
             mailbox.notifyAll();
             return true;
@@ -232,11 +242,14 @@ public final class QueryMonitor implements AutoCloseable {
         worker.interrupt();
     }
 
-    private void runWorker() {
+    private void runWorker(boolean cacheAnalysis) {
         try {
+            var workerAnalyzer = cacheAnalysis
+                ? analyzer.withCache(limits.maxCacheEntries(), limits.maxCachedSqlCharacters(), () -> diagnostics.record(ObservationLog.Code.ANALYSIS_CACHE_EVICTED))
+                : analyzer;
             Observation observation;
             while ((observation = take()) != null) {
-                var analysis = analyze(observation);
+                var analysis = analyze(observation, workerAnalyzer);
                 ExecutionEvent event;
                 synchronized (statsLock) {
                     synchronized (mailbox) {
@@ -261,6 +274,7 @@ public final class QueryMonitor implements AutoCloseable {
                 stopped = true;
                 discardPending();
             }
+            diagnostics.close(Duration.ZERO);
         }
     }
 
@@ -295,14 +309,17 @@ public final class QueryMonitor implements AutoCloseable {
         pending.clear();
     }
 
-    private @Nullable QueryAnalysis analyze(Observation observation) {
+    private @Nullable QueryAnalysis analyze(Observation observation, SqlAnalyzer workerAnalyzer) {
+        if (observation.oversized()) {
+            return new QueryAnalysis.Unavailable(Reason.SQL_TOO_LARGE);
+        }
         try {
-            var result = analyzer.analyze(observation.sql());
+            var result = workerAnalyzer.analyze(observation.sql());
             if (result == null) {
                 diagnostics.record(ObservationLog.Code.ANALYSIS_FAILED);
             }
             return result;
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             diagnostics.recordFailure(Failure.ANALYZE_STATEMENT, e);
             return null;
         }
@@ -325,7 +342,7 @@ public final class QueryMonitor implements AutoCloseable {
                 statistics.put(pattern.id(), stats);
             }
             stats.add(observation);
-            stats.addInspections(inspections);
+            stats.addInspections(inspections, limits.maxInspectionsPerPattern());
             return retainEvent(observation, pattern.id(), null, false);
         }
         var reason = analysis == null ? Reason.ANALYSIS_FAILED : ((QueryAnalysis.Unavailable) analysis).reason();
@@ -333,6 +350,7 @@ public final class QueryMonitor implements AutoCloseable {
         if (analysis != null) {
             diagnostics.record(switch (reason) {
                 case NO_SQL -> ObservationLog.Code.NO_SQL;
+                case SQL_TOO_LARGE -> ObservationLog.Code.SQL_TOO_LARGE;
                 case DIALECT_NOT_REGISTERED -> ObservationLog.Code.DIALECT_NOT_REGISTERED;
                 case UNSUPPORTED_SQL -> ObservationLog.Code.UNSUPPORTED_SQL;
                 case NORMALIZATION_UNAVAILABLE -> ObservationLog.Code.NORMALIZATION_UNAVAILABLE;
@@ -360,30 +378,48 @@ public final class QueryMonitor implements AutoCloseable {
         return event;
     }
 
-    @FunctionalInterface
-    public interface EventLogger {
+    public static final class Builder {
+        private final ObservationLog diagnostics;
+        private final SqlAnalyzer analyzer;
+        private @Nullable ObservationLimits observationLimits = Configuration.defaults().getObservationLimits();
+        private EventLimits eventLimits = Configuration.defaults().getEventLimits();
+        private @Nullable EventLogger eventLogger;
+        private boolean cacheAnalysis;
+
+        private Builder(ObservationLog diagnostics, SqlAnalyzer analyzer) {
+            this.diagnostics = Objects.requireNonNull(diagnostics);
+            this.analyzer = Objects.requireNonNull(analyzer);
+        }
+
+        public Builder observationLimits(@Nullable ObservationLimits limits) {
+            this.observationLimits = limits;
+            return this;
+        }
+
+        public Builder eventLimits(EventLimits limits) {
+            this.eventLimits = Objects.requireNonNull(limits);
+            return this;
+        }
+
+        public Builder eventLogger(@Nullable EventLogger logger) {
+            this.eventLogger = logger;
+            return this;
+        }
+
         /**
-         * Handles a retained event on the monitor worker. Returns false only when a rate limit suppresses the log.
+         * Enables reuse of inspection results by normalized pattern when the analyzer supports it.
          */
-        boolean log(UUID runtimeId, @Nullable String sourceId, ExecutionEvent event);
-    }
+        public Builder cacheAnalysis(boolean enabled) {
+            this.cacheAnalysis = enabled;
+            return this;
+        }
 
-    public record EventLimits(int capacity, Duration slowThreshold) {
-        public EventLimits {
-            if (capacity <= 0 || slowThreshold.isZero() || slowThreshold.isNegative() || slowThreshold.compareTo(MAX_WAIT) > 0) {
-                throw new IllegalArgumentException("Invalid notable event retention settings");
-            }
+        public QueryMonitor build() {
+            return new QueryMonitor(this);
         }
     }
 
-    public record Limits(int queueCapacity, int maxQueryGroups, Duration shutdownTimeout) {
-        private boolean isValid() {
-            return queueCapacity > 0 && maxQueryGroups > 0 && shutdownTimeout != null
-                && !shutdownTimeout.isNegative() && !shutdownTimeout.isZero() && shutdownTimeout.compareTo(MAX_WAIT) <= 0;
-        }
-    }
-
-    private record Observation(String sql, long elapsedNanos, boolean failed, Instant completedAt, ExecutionDetails details) {
+    private record Observation(@Nullable String sql, boolean oversized, long elapsedNanos, boolean failed, Instant completedAt, ExecutionDetails details) {
     }
 
     private static final class InvocationTotals {
@@ -443,7 +479,7 @@ public final class QueryMonitor implements AutoCloseable {
             }
         }
 
-        private void addInspections(List<QueryAnalysis.Inspection> inspections) {
+        private void addInspections(List<QueryAnalysis.Inspection> inspections, int maxInspections) {
             if (inspections.isEmpty()) {
                 return;
             }
@@ -457,7 +493,7 @@ public final class QueryMonitor implements AutoCloseable {
                     inspectionCounts.put(inspection, executions + 1);
                 }
                 else
-                    if (inspectionCounts.size() < MAX_INSPECTIONS_PER_PATTERN) {
+                    if (inspectionCounts.size() < maxInspections) {
                         inspectionCounts.put(inspection, 1L);
                     }
                     else {

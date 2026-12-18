@@ -1,7 +1,7 @@
 package io.github.icherg.inspectsql.jdbc;
 
+import io.github.icherg.inspectsql.core.observation.EventLogger;
 import io.github.icherg.inspectsql.core.observation.ExecutionEvent;
-import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,7 +14,7 @@ import java.util.function.LongSupplier;
 /**
  * Routes notable events through the application's logging backend, with one budget per driver runtime.
  */
-final class NotableEventLogger implements QueryMonitor.EventLogger {
+final class NotableEventLogger implements EventLogger {
     static final String LOGGER_NAME = "inspectsql.events";
     private static final long WINDOW_NANOS = TimeUnit.MINUTES.toNanos(1);
 

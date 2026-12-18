@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
+import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -11,7 +12,10 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,11 +23,15 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -41,6 +49,44 @@ class AutomaticReportingTest {
         assertTrue(output.stdout().contains("retained=2"));
         assertTrue(output.stderr().isEmpty(), output.stderr());
         assertPrivateValuesAbsent(output.stdout());
+    }
+
+    @Test
+    void analyzerStartupFailureUsesTheNativeConnectionWithoutStartingObservation() throws Exception {
+        var classpath = Arrays.stream(System.getProperty("surefire.test.class.path").split(Pattern.quote(File.pathSeparator)))
+            .filter(entry -> !Path.of(entry).getFileName().toString().startsWith("sqm-parser-ansi-"))
+            .collect(Collectors.joining(File.pathSeparator));
+        var output = launchWithClasspath(classpath, URL, "missing-analyzer");
+        assertTrue(output.stdout().isEmpty(), output.stdout());
+        assertTrue(output.stderr().isEmpty(), output.stderr());
+        var diagnostics = Files.readAllLines(directory.resolve("diagnostics.log"));
+        assertEquals(2, diagnostics.size(), diagnostics.toString());
+        for (var diagnostic : diagnostics) {
+            assertTrue(diagnostic.contains("source=h2"), diagnostic);
+            assertTrue(diagnostic.contains("Could not initialize the query analyzer"), diagnostic);
+            assertTrue(diagnostic.contains("exception=java.lang.NoClassDefFoundError"), diagnostic);
+        }
+    }
+
+    @Test
+    void jdbcReadsObservationLimitsFromDeploymentProperties() throws Exception {
+        var output = launch(URL, "observation-limits", "report.format=json", "observation.max-query-groups=1", "observation.max-sql-characters=60");
+        var source = source(output.stdout());
+        assertEquals(1, source.path("catalog").size());
+        assertEquals(4, source.path("coverage").path("delivery").path("processed").asInt());
+        assertEquals(1, source.path("coverage").path("overflow").asInt());
+        assertEquals(1, source.path("coverage").path("unavailableStatistics").path("SQL_TOO_LARGE").path("invocations").path("count").asInt());
+        assertPrivateValuesAbsent(output.stdout());
+    }
+
+    @Test
+    void invalidObservationSettingsUseDefaultsAndDiscloseTheSetting() throws Exception {
+        var output = launch(URL, "shutdown", "report.format=json", "observation.queue-capacity=private_limit_marker");
+        assertEquals(2, source(output.stdout()).path("catalog").size());
+        var diagnostics = Files.readString(directory.resolve("diagnostics.log"));
+        assertTrue(diagnostics.contains("INVALID_OBSERVATION_CONFIGURATION"), diagnostics);
+        assertTrue(diagnostics.contains("inspectsql.observation.queue-capacity"), diagnostics);
+        assertFalse(diagnostics.contains("private_limit_marker"), diagnostics);
     }
 
     @Test
@@ -378,13 +424,32 @@ class AutomaticReportingTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"slow-report", "failing-report"})
+    void periodicOutputProblemsLeaveJdbcAndObservationRunning(String mode) throws Exception {
+        var output = launch(URL, mode, "report.interval=PT0.03S", "observation.shutdown-timeout=PT1S");
+        assertEquals("JDBC calls still work", output.stdout().strip());
+        assertTrue(output.stderr().isEmpty(), output.stderr());
+        var diagnostics = Files.readString(directory.resolve("diagnostics.log"));
+        if ("slow-report".equals(mode)) {
+            assertTrue(diagnostics.contains("REPORT_SHUTDOWN_TIMEOUT"), diagnostics);
+        } else {
+            assertTrue(diagnostics.contains("Could not write the report to stdout"), diagnostics);
+        }
+        assertFalse(diagnostics.contains("private_stream_error"), diagnostics);
+    }
+
     private Output launch(String url, String mode, String... settings) throws Exception {
+        return launchWithClasspath(System.getProperty("surefire.test.class.path"), url, mode, settings);
+    }
+
+    private Output launchWithClasspath(String classpath, String url, String mode, String... settings) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         var args = new ArrayList<>(List.of(java, "-Dinspectsql.diagnostics.file=" + directory.resolve("diagnostics.log")));
         for (var setting : settings) {
             args.add("-Dinspectsql." + setting);
         }
-        args.addAll(List.of("-cp", System.getProperty("surefire.test.class.path"), Workload.class.getName(), url, mode));
+        args.addAll(List.of("-cp", classpath, Workload.class.getName(), url, mode));
         var stdout = directory.resolve("stdout.txt");
         var stderr = directory.resolve("stderr.txt");
         var process = new ProcessBuilder(args).directory(directory.toFile())
@@ -455,6 +520,24 @@ class AutomaticReportingTest {
                 default -> { }
             }
             var url = args[0];
+            if ("missing-analyzer".equals(args[1])) {
+                var driver = (InspectSqlDriver) DriverManager.getDriver(url);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    try (var connection = DriverManager.getConnection(url);
+                         var statement = connection.createStatement();
+                         var rows = statement.executeQuery("SELECT 42")) {
+                        assertInstanceOf(org.h2.jdbc.JdbcConnection.class, connection);
+                        assertTrue(rows.next());
+                        assertEquals(42, rows.getInt(1));
+                    }
+                    assertTrue(driver.snapshots().isEmpty());
+                }
+                return;
+            }
+            if ("slow-report".equals(args[1]) || "failing-report".equals(args[1])) {
+                exerciseJdbcWithReportSink(url, "slow-report".equals(args[1]));
+                return;
+            }
             if ("structural-rules".equals(args[1])) {
                 try (var connection = DriverManager.getConnection(url);
                      var statement = connection.createStatement()) {
@@ -473,6 +556,7 @@ class AutomaticReportingTest {
                 expectFailure(query::executeQuery);
                 expectFailure(() -> statement.executeQuery("NOT SQL unique_parser_marker"));
                 switch (args[1]) {
+                    case "observation-limits" -> statement.executeQuery("SELECT 99 AS extra").close();
                     case "notable-events" -> {
                         for (int i = 0; i < 3; i++) {
                             expectFailure(query::executeQuery);
@@ -538,6 +622,59 @@ class AutomaticReportingTest {
                     default -> { }
                 }
             }
+        }
+
+        private static void exerciseJdbcWithReportSink(String url, boolean slow) throws Exception {
+            var reporting = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var stdout = System.out;
+            try (var stream = new PrintStream(new OutputStream() {
+                @Override
+                public void write(int ignored) throws IOException {
+                    reporting.countDown();
+                    if (!slow) {
+                        throw new IOException("private_stream_error");
+                    }
+                    boolean interrupted = false;
+                    while (release.getCount() > 0) {
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
+                    }
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            })) {
+                System.setOut(stream);
+                try (var connection = DriverManager.getConnection(url); var statement = connection.createStatement()) {
+                    statement.executeQuery("SELECT 41").close();
+                    assertTrue(reporting.await(5, TimeUnit.SECONDS));
+                    try (var rows = statement.executeQuery("SELECT 42")) {
+                        assertTrue(rows.next());
+                        assertEquals(42, rows.getInt(1));
+                    }
+                    expectFailure(() -> statement.executeQuery("SELECT CAST('bad value' AS INTEGER)"));
+                    var driver = (InspectSqlDriver) DriverManager.getDriver(url);
+                    var snapshot = InspectSqlDriverTest.awaitSnapshots(driver, 3).getFirst();
+                    assertEquals(3, snapshot.delivery().processed());
+                    assertEquals(1, snapshot.statistics().values().stream().mapToLong(QuerySnapshot.ExecutionStatistics::failures).sum());
+
+                    assertTimeout(Duration.ofSeconds(3), () -> DriverManager.deregisterDriver(driver));
+                    DriverManager.deregisterDriver(driver);
+                    assertFalse(connection.isClosed());
+                    try (var rows = statement.executeQuery("SELECT 43")) {
+                        assertTrue(rows.next());
+                        assertEquals(43, rows.getInt(1));
+                    }
+                } finally {
+                    release.countDown();
+                    System.setOut(stdout);
+                }
+            }
+            System.out.println("JDBC calls still work");
         }
 
         private static void expectFailure(Query execution) {

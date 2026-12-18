@@ -5,10 +5,14 @@ import io.github.icherg.inspectsql.core.analysis.InspectionResult;
 import io.github.icherg.inspectsql.core.analysis.Parsers;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalysis;
 import io.github.icherg.inspectsql.core.analysis.QueryAnalyzer;
+import io.github.icherg.inspectsql.core.analysis.QueryInspector;
+import io.github.icherg.inspectsql.core.analysis.QueryPattern;
+import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
 import io.github.icherg.inspectsql.core.configuration.Configuration;
 import io.github.icherg.inspectsql.core.observation.ExecutionDetails.Kind;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot.BatchOutcome;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot.InvocationStatistics;
+import io.sqm.core.Statement;
 import io.sqm.core.dialect.SqlDialectId;
 import io.sqm.parser.postgresql.spi.PostgresSpecs;
 import org.junit.jupiter.api.Test;
@@ -18,17 +22,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class QueryMonitorTest {
     private static final Duration WAIT = Duration.ofSeconds(5);
-    private static final QueryMonitor.EventLimits EVENT_LIMITS = Configuration.defaults().getEventLimits();
     private static final ExecutionDetails QUERY_DETAILS = new ExecutionDetails(Kind.QUERY, null, null, 0, UpdateCounts.NONE);
     @TempDir
     Path logDirectory;
@@ -42,12 +48,13 @@ class QueryMonitorTest {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var worker = new AtomicReference<Thread>();
-        try (var monitor = new QueryMonitor(log(logDirectory.resolve("diagnostics.log")), sql -> {
+        SqlAnalyzer blockingAnalyzer = sql -> {
             worker.set(Thread.currentThread());
             entered.countDown();
             await(release);
             return analyzer.analyze(sql);
-        }, new QueryMonitor.Limits(1, 4, WAIT), EVENT_LIMITS)) {
+        };
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("diagnostics.log")), blockingAnalyzer).observationLimits(new ObservationLimits(1, 4, WAIT)).build()) {
             try {
                 assertTrue(monitor.recordExecution("SELECT 1", 10, false, QUERY_DETAILS));
                 assertTrue(entered.await(WAIT.toNanos(), TimeUnit.NANOSECONDS));
@@ -77,8 +84,7 @@ class QueryMonitorTest {
 
     @Test
     void boundsGroupsAndPreservesUnavailableObservations() {
-        try (var monitor = new QueryMonitor(log(logDirectory.resolve("diagnostics.log")),
-            analyzer, new QueryMonitor.Limits(4, 1, WAIT), EVENT_LIMITS)) {
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("diagnostics.log")), analyzer).observationLimits(new ObservationLimits(4, 1, WAIT)).build()) {
             assertTrue(monitor.recordExecution("SELECT 1", 10, false, QUERY_DETAILS));
             assertTrue(monitor.recordExecution("SELECT 1, 2", 20, false, QUERY_DETAILS));
             assertTrue(monitor.recordExecution("CREATE TABLE example (id int)", 30, false, QUERY_DETAILS));
@@ -102,9 +108,101 @@ class QueryMonitorTest {
     }
 
     @Test
+    void retainsBoundedStatisticsAndEventsDuringDistinctQueryChurn() {
+        var sample = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze("SELECT 1")).pattern();
+        var limits = new ObservationLimits(8, 4, WAIT);
+        var events = new EventLimits(5, Duration.ofNanos(1));
+        SqlAnalyzer distinctQueries = sql -> new QueryAnalysis.Available(new QueryPattern(sql, sample.dialect(), sample.statement(), false));
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("churn.log")), distinctQueries).observationLimits(limits).eventLimits(events).build()) {
+            int submitted = 0;
+            for (int batch = 0; batch < 32; batch++) {
+                for (int i = 0; i < limits.queueCapacity(); i++) {
+                    assertTrue(monitor.recordExecution("query-" + submitted++, 10, false, QUERY_DETAILS));
+                }
+                awaitObservations(monitor);
+            }
+            assertTrue(monitor.recordExecution("query-0", 10, true, QUERY_DETAILS));
+            monitor.close();
+
+            var snapshot = monitor.snapshot();
+            assertEquals(new QuerySnapshot.Delivery(submitted + 1, submitted + 1, 0, 0), snapshot.delivery());
+            assertEquals(4, snapshot.catalog().size());
+            assertEquals(snapshot.catalog().keySet(), snapshot.statistics().keySet());
+            assertEquals(2, snapshot.statistics().get("query-0").executions());
+            assertEquals(1, snapshot.statistics().get("query-0").failures());
+            assertEquals(submitted - 4, snapshot.overflow().executions());
+            assertEquals(events.capacity(), snapshot.events().size());
+            assertEquals(submitted + 1 - events.capacity(), snapshot.evictedEvents());
+            assertEquals("query-0", snapshot.events().getLast().patternId());
+            for (var event : snapshot.events().subList(0, events.capacity() - 1)) {
+                assertTrue(event.catalogOverflow());
+                assertNull(event.patternId());
+            }
+        }
+    }
+
+    @Test
+    void cachesNormalizedInspectionsWithLeastRecentlyUsedEviction() throws Exception {
+        var calls = new AtomicInteger();
+        var path = logDirectory.resolve("cache.log");
+        var configuration = Configuration.of(Map.of(
+            "inspectsql.observation.max-cache-entries", "2",
+            "inspectsql.observation.max-cached-sql-characters", "20"
+        ));
+        var inspector = new QueryInspector() {
+            @Override
+            public String id() {
+                return "counting-inspector";
+            }
+
+            @Override
+            public boolean supportsNormalizedStatement() {
+                return true;
+            }
+
+            @Override
+            public List<InspectionResult> inspect(Statement statement) {
+                calls.incrementAndGet();
+                return List.of();
+            }
+        };
+        var countingAnalyzer = new QueryAnalyzer(
+            new DialectProfile(SqlDialectId.POSTGRESQL, "18.0"),
+            new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new)),
+            List.of(inspector)
+        );
+        var statements = List.of(
+            "SELECT 1",
+            "SELECT 1 + 1",
+            "CREATE TABLE unsupported (id int)",
+            "CREATE TABLE unsupported (id int)",
+            "SELECT 2",
+            "SELECT 1 * 1",
+            "SELECT 3",
+            "SELECT 2 + 2",
+            "SELECT 'uncached literal'",
+            "SELECT 'uncached literal'"
+        );
+        try (var monitor = QueryMonitor.builder(log(path), countingAnalyzer).observationLimits(configuration.getObservationLimits()).cacheAnalysis(true).build()) {
+            for (var sql : statements) {
+                assertTrue(monitor.recordExecution(sql, 10, false, QUERY_DETAILS));
+            }
+            monitor.close();
+
+            var snapshot = monitor.snapshot();
+            assertEquals(6, calls.get());
+            assertEquals(2, snapshot.unavailable().get(QueryAnalysis.Reason.UNSUPPORTED_SQL).executions());
+            assertEquals(List.of(1L, 2L, 5L), snapshot.statistics().values().stream().map(QuerySnapshot.ExecutionStatistics::executions).sorted().toList());
+        }
+        var diagnostics = Files.readString(path);
+        assertTrue(diagnostics.contains("INFO ANALYSIS_CACHE_EVICTED"), diagnostics);
+        assertFalse(diagnostics.contains("uncached literal"), diagnostics);
+    }
+
+    @Test
     void separatesBatchOutcomesFromIndividualExecutionsOfTheSamePattern() {
         String sql = "UPDATE example SET value = 1";
-        try (var monitor = QueryMonitor.withEvents(log(logDirectory.resolve("diagnostics.log")), analyzer, EVENT_LIMITS)) {
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("diagnostics.log")), analyzer).build()) {
             assertTrue(monitor.recordExecution(sql, 10, false,
                 new ExecutionDetails(Kind.UPDATE, null, null, 0, new UpdateCounts(7, 1, 0, 0))));
             assertTrue(monitor.recordExecution(sql, 20, true,
@@ -142,7 +240,7 @@ class QueryMonitorTest {
         inspections.add(inspections.getFirst());
         var analysis = new QueryAnalysis.Available(pattern, inspections, 0);
 
-        try (var monitor = QueryMonitor.withEvents(log(logDirectory.resolve("diagnostics.log")), sql -> analysis, EVENT_LIMITS)) {
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("diagnostics.log")), sql -> analysis).build()) {
             assertTrue(monitor.recordExecution("SELECT 1", 10, false, QUERY_DETAILS));
             assertTrue(monitor.recordExecution("SELECT 2", 20, false, QUERY_DETAILS));
             awaitObservations(monitor);
@@ -160,11 +258,13 @@ class QueryMonitorTest {
     void accountsForInFlightWorkWhenShutdownDeadlineExpires() throws InterruptedException {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        try (var monitor = new QueryMonitor(log(logDirectory.resolve("diagnostics.log")), sql -> {
+        SqlAnalyzer blockingAnalyzer = sql -> {
             entered.countDown();
             await(release);
             return analyzer.analyze(sql);
-        }, new QueryMonitor.Limits(2, 4, Duration.ofMillis(50)), EVENT_LIMITS)) {
+        };
+        var limits = new ObservationLimits(2, 4, Duration.ofMillis(50));
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("diagnostics.log")), blockingAnalyzer).observationLimits(limits).build()) {
             try {
                 assertTrue(monitor.recordExecution("SELECT 1", 10, false, QUERY_DETAILS));
                 assertTrue(entered.await(WAIT.toNanos(), TimeUnit.NANOSECONDS));
@@ -180,22 +280,84 @@ class QueryMonitorTest {
     }
 
     @Test
-    void logsObservationFailuresAndContinuesWithTheNextQuery() throws Exception {
-        var log = logDirectory.resolve("diagnostics.log");
-        QuerySnapshot snapshot;
-        try (var monitor = QueryMonitor.withEvents(log(log), sql -> {
-            if (sql.equals("private SQL")) {
-                throw new IllegalStateException("private exception message");
+    void accountsForSubmissionsRacingWithRepeatedClose() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var startRace = new CountDownLatch(1);
+        var analyzerThread = new AtomicReference<Thread>();
+        int submissions = 1000;
+        var limits = new ObservationLimits(8, 4, Duration.ofMillis(50));
+        SqlAnalyzer blockingAnalyzer = sql -> {
+            analyzerThread.set(Thread.currentThread());
+            entered.countDown();
+            // This analyzer finishes only when the test releases it, even after the monitor interrupts it.
+            while (release.getCount() != 0) {
+                Thread.interrupted();
+                await(release);
             }
             return analyzer.analyze(sql);
-        }, EVENT_LIMITS)) {
-            assertFalse(monitor.recordExecution("private SQL", -1, false, QUERY_DETAILS));
-            assertTrue(monitor.recordExecution("private SQL", 10, false, QUERY_DETAILS));
-            assertTrue(monitor.recordExecution("SELECT 1", 20, false, QUERY_DETAILS));
+        };
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+             var monitor = QueryMonitor.builder(log(logDirectory.resolve("close-race.log")), blockingAnalyzer).observationLimits(limits).build()) {
+            try {
+                assertTrue(monitor.recordExecution("SELECT 1", 10, false, QUERY_DETAILS));
+                assertTrue(entered.await(WAIT.toNanos(), TimeUnit.NANOSECONDS));
+                var submitting = workers.submit(() -> {
+                    await(startRace);
+                    int accepted = 0;
+                    for (int index = 0; index < submissions; index++) {
+                        if (monitor.recordExecution("SELECT 2", 10, false, QUERY_DETAILS)) {
+                            accepted++;
+                        }
+                    }
+                    return accepted;
+                });
+                var closing = workers.submit(() -> {
+                    await(startRace);
+                    monitor.close();
+                });
+                startRace.countDown();
+                closing.get(WAIT.toNanos(), TimeUnit.NANOSECONDS);
+                int accepted = submitting.get(WAIT.toNanos(), TimeUnit.NANOSECONDS) + 1;
+
+                assertFalse(monitor.canObserve());
+                assertFalse(monitor.recordExecution("SELECT 3", 10, false, QUERY_DETAILS));
+                var expected = new QuerySnapshot.Delivery(accepted, 0, submissions + 2 - accepted, accepted);
+                assertEquals(expected, monitor.snapshot().delivery());
+                monitor.close();
+                assertEquals(expected, monitor.snapshot().delivery());
+
+                release.countDown();
+                assertTrue(analyzerThread.get().join(WAIT));
+                assertTrue(monitor.snapshot().catalog().isEmpty());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    void logsAnAnalysisFailureAndRetriesTheSameSql() throws Exception {
+        var log = logDirectory.resolve("diagnostics.log");
+        var attempts = new AtomicInteger();
+        var sql = "SELECT 1 /* private SQL */";
+        SqlAnalyzer retryingAnalyzer = statement -> {
+            if (attempts.getAndIncrement() == 0) {
+                throw new IllegalStateException("private exception message");
+            }
+            return analyzer.analyze(statement);
+        };
+        QuerySnapshot snapshot;
+        try (var monitor = QueryMonitor.builder(log(log), retryingAnalyzer).cacheAnalysis(true).build()) {
+            assertFalse(monitor.recordExecution(sql, -1, false, QUERY_DETAILS));
+            assertTrue(monitor.recordExecution(sql, 10, false, QUERY_DETAILS));
+            assertTrue(monitor.recordExecution(sql, 20, false, QUERY_DETAILS));
+            assertTrue(monitor.recordExecution(sql, 30, false, QUERY_DETAILS));
             awaitObservations(monitor);
 
             snapshot = monitor.snapshot();
-            assertEquals(new QuerySnapshot.Delivery(2, 2, 1, 0), snapshot.delivery());
+            assertEquals(new QuerySnapshot.Delivery(3, 3, 1, 0), snapshot.delivery());
+            assertEquals(3, attempts.get());
             assertEquals(1, snapshot.catalog().size());
             assertEquals(1, snapshot.unavailable().get(QueryAnalysis.Reason.ANALYSIS_FAILED).executions());
         }
@@ -211,9 +373,10 @@ class QueryMonitorTest {
     @Test
     void disclosesTheEventLoggingFailureWithoutStoppingObservation() throws Exception {
         var log = logDirectory.resolve("diagnostics.log");
-        try (var monitor = QueryMonitor.withEvents(log(log), analyzer, EVENT_LIMITS, (runtimeId, sourceId, event) -> {
+        EventLogger failingLogger = (runtimeId, sourceId, event) -> {
             throw new NoClassDefFoundError("private backend details");
-        })) {
+        };
+        try (var monitor = QueryMonitor.builder(log(log), analyzer).eventLogger(failingLogger).build()) {
             assertTrue(monitor.recordExecution("SELECT 1", 10, true, QUERY_DETAILS));
             assertTrue(monitor.recordExecution("SELECT 1", 20, false, QUERY_DETAILS));
             awaitObservations(monitor);
@@ -229,8 +392,7 @@ class QueryMonitorTest {
     @Test
     void invalidConfigurationDisablesCaptureAndWritesAnError() throws Exception {
         var log = logDirectory.resolve("diagnostics.log");
-        try (var monitor = new QueryMonitor(log(log), analyzer,
-            new QueryMonitor.Limits(0, 2, WAIT), EVENT_LIMITS)) {
+        try (var monitor = QueryMonitor.builder(log(log), analyzer).observationLimits(new ObservationLimits(0, 2, WAIT)).build()) {
             assertFalse(monitor.canObserve());
             assertFalse(monitor.recordExecution("SELECT 1", 10, false, QUERY_DETAILS));
             assertTrue(monitor.snapshot().catalog().isEmpty());
@@ -240,7 +402,7 @@ class QueryMonitorTest {
 
     @Test
     void exposesAFailedLogWriteWithoutStoppingObservation() {
-        var monitor = QueryMonitor.withEvents(log(logDirectory), analyzer, EVENT_LIMITS);
+        var monitor = QueryMonitor.builder(log(logDirectory), analyzer).build();
         try (monitor) {
             assertTrue(monitor.recordExecution("CREATE TABLE unsupported (id int)", 10, false, QUERY_DETAILS));
             assertTrue(monitor.recordExecution("SELECT 1", 20, false, QUERY_DETAILS));

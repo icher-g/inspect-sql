@@ -3,10 +3,12 @@ package io.github.icherg.inspectsql.jdbc;
 import io.github.icherg.inspectsql.core.analysis.QueryInspectors;
 import io.github.icherg.inspectsql.core.analysis.SqlAnalyzer;
 import io.github.icherg.inspectsql.core.configuration.Configuration;
+import io.github.icherg.inspectsql.core.observation.EventLogger;
 import io.github.icherg.inspectsql.core.observation.ObservationLog;
 import io.github.icherg.inspectsql.core.observation.ObservationLog.Failure;
 import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.QuerySnapshot;
+import org.jspecify.annotations.Nullable;
 
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -21,7 +23,6 @@ import java.util.logging.Logger;
 public final class InspectSqlDriver implements Driver {
     private static final String PREFIX = "jdbc:inspectsql:";
     private static final String JDBC_PREFIX = "jdbc:";
-    private static final long SHUTDOWN_NANOS = Duration.ofSeconds(5).toNanos();
     private static final long FINAL_REPORT_NANOS = Duration.ofSeconds(1).toNanos();
     private static final long DIAGNOSTICS_NANOS = Duration.ofMillis(250).toNanos();
 
@@ -39,7 +40,7 @@ public final class InspectSqlDriver implements Driver {
     private Configuration configuration = Configuration.defaults();
     private Path diagnosticsPath;
     private ObservationLog runtimeDiagnostics;
-    private QueryMonitor.EventLogger eventLogger;
+    private EventLogger eventLogger;
     private RuntimeReporter reporter;
     private Thread shutdownHook;
     private boolean monitoringStopped;
@@ -72,8 +73,8 @@ public final class InspectSqlDriver implements Driver {
         return JDBC_PREFIX + url.substring(PREFIX.length());
     }
 
-    private static Duration remaining(long start, long reservedNanos) {
-        return Duration.ofNanos(Math.max(0, SHUTDOWN_NANOS - (System.nanoTime() - start) - reservedNanos));
+    private static Duration remaining(long start, long shutdownNanos, long reservedNanos) {
+        return Duration.ofNanos(Math.max(0, shutdownNanos - (System.nanoTime() - start) - reservedNanos));
     }
 
     private void configureRuntime() {
@@ -100,6 +101,10 @@ public final class InspectSqlDriver implements Driver {
         if (invalidDiagnosticsFile != null) {
             runtimeDiagnostics.recordFailure(Failure.RESOLVE_DIAGNOSTICS_FILE, invalidDiagnosticsFile);
         }
+        var observationLimitsError = configuration.getObservationLimitsError();
+        if (observationLimitsError != null) {
+            runtimeDiagnostics.recordObservationConfigurationFailure(observationLimitsError);
+        }
         var eventLimitsError = configuration.getEventLimitsError();
         if (eventLimitsError != null) {
             runtimeDiagnostics.recordEventConfigurationFailure(eventLimitsError);
@@ -119,18 +124,24 @@ public final class InspectSqlDriver implements Driver {
         }
     }
 
-    private QueryMonitor configureMonitor(String sourceId) {
+    private @Nullable QueryMonitor configureMonitor(String sourceId) {
         var diagnostics = new ObservationLog(runtimeId, sourceId, diagnosticsPath);
         SqlAnalyzer analyzer;
         try {
             analyzer = JdbcDialects.analyzerFor(
                 sourceId,
                 QueryInspectors.configuredWithDiagnostics(configuration, diagnostics::recordInspectorConfigurationFailure));
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             diagnostics.recordFailure(Failure.CREATE_ANALYZER, e);
-            analyzer = null;
+            diagnostics.close(Duration.ofNanos(DIAGNOSTICS_NANOS));
+            return null;
         }
-        return QueryMonitor.withEvents(diagnostics, analyzer, configuration.getEventLimits(), eventLogger);
+        return QueryMonitor.builder(diagnostics, analyzer)
+            .observationLimits(configuration.getObservationLimits())
+            .eventLimits(configuration.getEventLimits())
+            .eventLogger(eventLogger)
+            .cacheAnalysis(true)
+            .build();
     }
 
     /**
@@ -144,16 +155,19 @@ public final class InspectSqlDriver implements Driver {
         return active.stream().map(QueryMonitor::snapshot).toList();
     }
 
-    private synchronized QueryMonitor monitor(String sourceId) {
+    private synchronized @Nullable QueryMonitor monitor(String sourceId) {
         if (monitoringStopped) {
             return null;
         }
-        boolean first = monitors.isEmpty();
-        if (first) {
-            configureRuntime();
+        if (!monitors.isEmpty()) {
+            return monitors.computeIfAbsent(sourceId, this::configureMonitor);
         }
-        var monitor = monitors.computeIfAbsent(sourceId, this::configureMonitor);
-        if (first) {
+        try {
+            configureRuntime();
+            var monitor = monitors.computeIfAbsent(sourceId, this::configureMonitor);
+            if (monitor == null) {
+                return null;
+            }
             try {
                 var hook = new Thread(() -> closeRuntime(true), "inspectsql-shutdown");
                 Runtime.getRuntime().addShutdownHook(hook);
@@ -163,8 +177,14 @@ public final class InspectSqlDriver implements Driver {
                 return monitor;
             }
             reporter = RuntimeReporter.start(configuration, this::snapshots, runtimeDiagnostics, runtimeId);
+            return monitor;
+        } finally {
+            if (monitors.isEmpty() && runtimeDiagnostics != null) {
+                runtimeDiagnostics.close(Duration.ofNanos(DIAGNOSTICS_NANOS));
+                runtimeDiagnostics = null;
+                eventLogger = null;
+            }
         }
-        return monitor;
     }
 
     private void closeRuntime(boolean fromHook) {
@@ -191,17 +211,20 @@ public final class InspectSqlDriver implements Driver {
                 runtimeDiagnostics.recordFailure(Failure.REMOVE_SHUTDOWN_HOOK, e);
             }
         }
+        long shutdownNanos = configuration.getObservationLimits().shutdownTimeout().toNanos();
+        // Keep time to flush diagnostics even when final publication uses its full budget.
+        long diagnosticsReserve = Math.min(DIAGNOSTICS_NANOS, shutdownNanos / 4);
+        long publicationReserve = reporter == null ? 0 : Math.min(FINAL_REPORT_NANOS, shutdownNanos / 5);
         try {
-            long publicationReserve = reporter == null ? 0 : FINAL_REPORT_NANOS;
             for (var monitor : active) {
-                monitor.closeWithin(remaining(start, publicationReserve + DIAGNOSTICS_NANOS));
+                monitor.closeWithin(remaining(start, shutdownNanos, publicationReserve + diagnosticsReserve));
             }
             if (reporter != null) {
-                reporter.finish(remaining(start, DIAGNOSTICS_NANOS));
+                reporter.finish(remaining(start, shutdownNanos, diagnosticsReserve));
             }
         } finally {
             if (runtimeDiagnostics != null) {
-                runtimeDiagnostics.close(remaining(start, 0));
+                runtimeDiagnostics.close(remaining(start, shutdownNanos, 0));
             }
             synchronized (this) {
                 monitors.clear();

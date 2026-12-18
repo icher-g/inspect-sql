@@ -9,6 +9,7 @@ import java.util.Objects;
 public sealed interface QueryAnalysis {
     enum Reason {
         NO_SQL,
+        SQL_TOO_LARGE,
         DIALECT_NOT_REGISTERED,
         UNSUPPORTED_SQL,
         NORMALIZATION_UNAVAILABLE,

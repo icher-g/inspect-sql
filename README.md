@@ -215,6 +215,22 @@ that SQM cannot analyze, keeps basic execution statistics in the unavailable
 group for its analysis status. InspectSQL captures no bind values or database
 exception messages.
 
+By default each JDBC source queues up to 256 observations and retains up to 1,024 query
+patterns with their statistics. A full queue drops new observations. Once the
+catalog is full, new patterns count toward overflow and existing patterns
+continue to accumulate statistics. Reports disclose drops, overflow, abandoned
+observations, omitted findings, and event evictions.
+
+With the default input limit, SQL over 131,072 UTF-16 code units still runs through JDBC and contributes
+timing and outcome statistics under `SQL_TOO_LARGE`. The monitor skips analysis
+and retains no text for those executions. The JDBC analysis worker parses each
+statement and caches structural findings by normalized pattern ID for up to 256
+patterns per source by default. Statements up to 4,096 UTF-16 code units
+are eligible by default. Inspectors that use literal values run for each
+execution. Diagnostics count cache evictions as `ANALYSIS_CACHE_EVICTED`.
+Set the `inspectsql.observation.*` JVM properties to tune these limits.
+[Observation settings](docs/first-release-design.md#deployment-configuration)
+
 `prepareCall` returns the native `CallableStatement`, whose executions are
 outside observation. `unwrap` and `isWrapperFor` recognize JDBC interfaces
 implemented by the wrapper and delegate other requests to the driver. Calls

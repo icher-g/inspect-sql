@@ -11,6 +11,7 @@ import io.sqm.core.*;
 import io.sqm.core.utils.HashUtils;
 import io.sqm.json.SqmJsonMixins;
 import io.sqm.parser.spi.ParseContext;
+import org.jspecify.annotations.Nullable;
 
 import java.util.*;
 
@@ -23,7 +24,7 @@ public final class QueryAnalyzer implements SqlAnalyzer {
     private static final String FINGERPRINT_VERSION = "v1";
     private static final String HINTED_FINGERPRINT_VERSION = "v2";
     // Bump when the implementation of query analysis changes.
-    private static final String ANALYSIS_REVISION = "1";
+    private static final String ANALYSIS_REVISION = "2";
     private static final ObjectWriter FINGERPRINT_WRITER =
         SqmJsonMixins.configure(JsonMapper.builder()
                 .addModule(new Jdk8Module())
@@ -61,6 +62,29 @@ public final class QueryAnalyzer implements SqlAnalyzer {
 
     @Override
     public QueryAnalysis analyze(String sql) {
+        return analyze(sql, null);
+    }
+
+    @Override
+    public SqlAnalyzer withCache(int maxEntries, int maxSqlCharacters, Runnable onEviction) {
+        if (maxEntries <= 0 || inspectors.isEmpty()) {
+            return this;
+        }
+        var cache = new InspectionCache(maxEntries, onEviction);
+        return new SqlAnalyzer() {
+            @Override
+            public QueryAnalysis analyze(String sql) {
+                return QueryAnalyzer.this.analyze(sql, sql != null && sql.length() <= maxSqlCharacters ? cache : null);
+            }
+
+            @Override
+            public Optional<String> analysisRevision() {
+                return QueryAnalyzer.this.analysisRevision();
+            }
+        };
+    }
+
+    private QueryAnalysis analyze(String sql, @Nullable InspectionCache cache) {
         if (sql == null || sql.isBlank()) {
             return new QueryAnalysis.Unavailable(NO_SQL);
         }
@@ -99,20 +123,59 @@ public final class QueryAnalyzer implements SqlAnalyzer {
         if (inspectors.isEmpty()) {
             return new QueryAnalysis.Available(pattern);
         }
+        var cached = cache == null ? null : cache.get(pattern.id());
         var inspections = new ArrayList<QueryAnalysis.Inspection>();
         int failures = 0;
         for (var entry : inspectors.entrySet()) {
             try {
                 var inspector = entry.getValue();
-                var results = inspector.inspect(statement);
+                boolean normalized = inspector.supportsNormalizedStatement();
+                var previous = normalized && cached != null ? cached.get(entry.getKey()) : null;
+                if (previous != null) {
+                    inspections.addAll(previous);
+                    continue;
+                }
+                int first = inspections.size();
+                var results = inspector.inspect(normalized ? pattern.statement() : statement);
                 for (var result : results) {
                     inspections.add(new QueryAnalysis.Inspection(entry.getKey(), result));
+                }
+                if (normalized && cache != null) {
+                    if (cached == null) {
+                        cached = cache.add(pattern.id());
+                    }
+                    cached.put(entry.getKey(), List.copyOf(inspections.subList(first, inspections.size())));
                 }
             } catch (RuntimeException | LinkageError e) {
                 failures++;
             }
         }
         return new QueryAnalysis.Available(pattern, inspections, failures);
+    }
+
+    private static final class InspectionCache {
+        private final LinkedHashMap<String, Map<String, List<QueryAnalysis.Inspection>>> patterns = new LinkedHashMap<>(16, 0.75f, true);
+        private final int maxEntries;
+        private final Runnable onEviction;
+
+        private InspectionCache(int maxEntries, Runnable onEviction) {
+            this.maxEntries = maxEntries;
+            this.onEviction = Objects.requireNonNull(onEviction);
+        }
+
+        private @Nullable Map<String, List<QueryAnalysis.Inspection>> get(String patternId) {
+            return patterns.get(patternId);
+        }
+
+        private Map<String, List<QueryAnalysis.Inspection>> add(String patternId) {
+            if (patterns.size() == maxEntries) {
+                patterns.pollFirstEntry();
+                onEviction.run();
+            }
+            var inspections = new HashMap<String, List<QueryAnalysis.Inspection>>();
+            patterns.put(patternId, inspections);
+            return inspections;
+        }
     }
 
     private static final class PlaceholderTransformer extends TableAliasPreservingTransformer {

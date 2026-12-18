@@ -128,6 +128,10 @@ public final class ObservationLog {
         recordDetail(new Detail(Code.INVALID_INSPECTOR_CONFIGURATION, message, null));
     }
 
+    public void recordObservationConfigurationFailure(String message) {
+        recordDetail(new Detail(Code.INVALID_OBSERVATION_CONFIGURATION, message, null));
+    }
+
     public void recordEventConfigurationFailure(String message) {
         recordDetail(new Detail(Code.INVALID_EVENT_CONFIGURATION, message, null));
     }
@@ -270,6 +274,7 @@ public final class ObservationLog {
 
     enum Code {
         INVALID_CONFIGURATION("ERROR"),
+        INVALID_OBSERVATION_CONFIGURATION("WARN"),
         CONFIGURATION_READ_FAILED("WARN"),
         INVALID_DIAGNOSTICS_FILE("WARN"),
         INVALID_INSPECTOR_CONFIGURATION("WARN"),
@@ -282,7 +287,9 @@ public final class ObservationLog {
         INVALID_DURATION("WARN"),
         QUEUE_FULL("WARN"),
         CATALOG_FULL("WARN"),
+        ANALYSIS_CACHE_EVICTED("INFO"),
         NO_SQL("WARN"),
+        SQL_TOO_LARGE("WARN"),
         DIALECT_NOT_REGISTERED("WARN"),
         UNSUPPORTED_SQL("WARN"),
         NORMALIZATION_UNAVAILABLE("ERROR"),
