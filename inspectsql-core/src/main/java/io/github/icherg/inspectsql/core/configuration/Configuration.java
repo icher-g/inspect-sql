@@ -29,7 +29,7 @@ public final class Configuration {
 
     private static final int DEFAULT_REPORT_MAX_SQL_CHARACTERS = 64 * 1024;
     private static final Duration MAX_NANOSECOND_DURATION = Duration.ofNanos(Long.MAX_VALUE);
-    private static final ObservationLimits DEFAULT_OBSERVATION_LIMITS = new ObservationLimits(256, 1024, Duration.ofSeconds(5), 128 * 1024, 4096, 256, 64);
+    private static final ObservationLimits DEFAULT_OBSERVATION_LIMITS = new ObservationLimits(256, 1024, Duration.ofSeconds(5), 128 * 1024, 4096, 256, 64, 256);
     private static final EventLimits DEFAULT_EVENT_LIMITS = new EventLimits(100, Duration.ofSeconds(1));
     private static final Configuration DEFAULTS = new Configuration(Map.of());
     private final Map<String, String> properties;
@@ -51,7 +51,8 @@ public final class Configuration {
                 integerProperty(OBSERVATION_PREFIX + "max-sql-characters", 1, defaults.maxSqlCharacters()),
                 integerProperty(OBSERVATION_PREFIX + "max-cached-sql-characters", 1, defaults.maxCachedSqlCharacters()),
                 integerProperty(OBSERVATION_PREFIX + "max-cache-entries", 0, defaults.maxCacheEntries()),
-                integerProperty(OBSERVATION_PREFIX + "max-inspections-per-pattern", 1, defaults.maxInspectionsPerPattern())
+                integerProperty(OBSERVATION_PREFIX + "max-inspections-per-pattern", 1, defaults.maxInspectionsPerPattern()),
+                integerProperty(OBSERVATION_PREFIX + "max-prepared-cache-entries", 0, defaults.maxPreparedCacheEntries())
             );
         } catch (InvalidSetting e) {
             observation = defaults;

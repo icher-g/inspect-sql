@@ -142,6 +142,51 @@ class QueryMonitorTest {
     }
 
     @Test
+    void cachesSuccessfulPreparedTemplatesByExactSqlAndEvictsTheLeastRecentlyUsed() throws Exception {
+        var configuration = Configuration.of(Map.of(
+            "inspectsql.observation.max-prepared-cache-entries", "2",
+            "inspectsql.observation.max-cached-sql-characters", "12"
+        ));
+        var first = "SELECT 1";
+        var second = "SELECT 10";
+        var third = "SELECT 100";
+        var tooLong = "SELECT 1234567890";
+        var unavailable = "SELECT FROM";
+        var partial = "SELECT 2";
+        var analyzed = new ArrayList<String>();
+        SqlAnalyzer counting = sql -> {
+            analyzed.add(sql);
+            if (sql.equals(unavailable)) {
+                return new QueryAnalysis.Unavailable(QueryAnalysis.Reason.UNSUPPORTED_SQL);
+            }
+            var analysis = analyzer.analyze(sql);
+            if (sql.equals(partial) && analysis instanceof QueryAnalysis.Available available) {
+                return new QueryAnalysis.Available(available.pattern(), List.of(), 1);
+            }
+            return analysis;
+        };
+
+        try (var monitor = QueryMonitor.builder(log(logDirectory.resolve("prepared-cache.log")), counting)
+            .observationLimits(configuration.getObservationLimits())
+            .cachePreparedAnalysis(true)
+            .build()) {
+            for (var sql : List.of(first, second, first, third, first, second, tooLong, tooLong, unavailable, unavailable, partial, partial)) {
+                assertTrue(monitor.recordPreparedExecution(sql, 10, false, QUERY_DETAILS));
+            }
+            assertTrue(monitor.recordExecution(first, 10, false, QUERY_DETAILS));
+            assertTrue(monitor.recordExecution(first, 10, false, QUERY_DETAILS));
+            awaitObservations(monitor);
+
+            var snapshot = monitor.snapshot();
+            assertEquals(List.of(first, second, third, second, tooLong, tooLong, unavailable, unavailable, partial, partial, first, first), analyzed);
+            assertEquals(new QuerySnapshot.Delivery(14, 14, 0, 0), snapshot.delivery());
+            assertEquals(new QuerySnapshot.PreparedCache(2, 8, 2, 2, first.length() + second.length()), snapshot.preparedCache());
+            monitor.close();
+            assertEquals(new QuerySnapshot.PreparedCache(2, 8, 2, 0, 0), monitor.snapshot().preparedCache());
+        }
+    }
+
+    @Test
     void cachesNormalizedInspectionsWithLeastRecentlyUsedEviction() throws Exception {
         var calls = new AtomicInteger();
         var path = logDirectory.resolve("cache.log");

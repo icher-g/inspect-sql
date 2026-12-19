@@ -33,19 +33,29 @@ class InspectSqlDriverTest {
         var priorLog = System.setProperty("inspectsql.diagnostics.file", diagnostics.toString());
         var priorInspectors = System.setProperty("inspectsql.inspectors", "unknown-inspector");
         try {
+            var repeated = "SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER)";
+            var literal = "SELECT CAST(51 AS INTEGER) + CAST(2 AS INTEGER)";
             try (var connection = DriverManager.getConnection(url, "sa", "")) {
-                assertEquals(42, queryResult(connection, "SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER)", 40, 2));
+                assertEquals(42, queryResult(connection, repeated, 40, 2));
+                assertEquals(43, queryResult(connection, repeated, 41, 2));
                 assertEquals(51, queryResult(connection, "SELECT CAST(50 AS INTEGER) + CAST(? AS INTEGER)", 1));
-                assertEquals(53, queryResult(connection, "SELECT CAST(51 AS INTEGER) + CAST(2 AS INTEGER)"));
+                assertEquals(53, queryResult(connection, literal));
+                try (var statement = connection.createStatement(); var rows = statement.executeQuery(literal)) {
+                    assertTrue(rows.next());
+                    assertEquals(53, rows.getInt(1));
+                }
             }
 
-            var snapshot = awaitSnapshots(driver, 3).getFirst();
-            assertEquals(new QuerySnapshot.Delivery(3, 3, 0, 0), snapshot.delivery());
+            var snapshot = awaitSnapshots(driver, 5).getFirst();
+            assertEquals(new QuerySnapshot.Delivery(5, 5, 0, 0), snapshot.delivery());
+            assertEquals(1, snapshot.preparedCache().hits());
+            assertEquals(3, snapshot.preparedCache().misses());
+            assertEquals(3, snapshot.preparedCache().retainedEntries());
             assertEquals(1, snapshot.catalog().size());
             var pattern = snapshot.catalog().values().iterator().next();
             assertEquals(SqlDialectId.ANSI, pattern.dialect());
             var statistics = snapshot.statistics().get(pattern.id());
-            assertEquals(3, statistics.executions());
+            assertEquals(5, statistics.executions());
             assertTrue(statistics.inspections().isEmpty());
         } finally {
             try {

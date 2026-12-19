@@ -354,7 +354,7 @@ class ObservedConnectionTest {
                 yield true;
             }
             case "getResultSet" -> switch (resultNumber.get()) {
-                case 0 -> first;
+                case 0, 3 -> first;
                 case 2 -> second;
                 default -> null;
             };
@@ -362,7 +362,8 @@ class ObservedConnectionTest {
                 if (args != null) {
                     assertEquals(KEEP_CURRENT_RESULT, args[0]);
                 }
-                yield resultNumber.incrementAndGet() == 2;
+                int next = resultNumber.incrementAndGet();
+                yield next == 2 || next == 3;
             }
             case "getUpdateCount" -> resultNumber.get() == 1 ? 4 : -1;
             case "getLargeUpdateCount" -> resultNumber.get() == 1 ? 4L : -1L;
@@ -413,7 +414,14 @@ class ObservedConnectionTest {
             assertEquals(4, statement.getUpdateCount());
             assertEquals(4L, statement.getLargeUpdateCount());
             assertTrue(statement.getMoreResults());
-            assertSame(second, statement.getResultSet().unwrap(VendorAccess.class));
+            var nextRows = statement.getResultSet();
+            assertEquals(first, second);
+            assertNotSame(rows, nextRows);
+            assertSame(second, nextRows.unwrap(VendorAccess.class));
+            assertSame(nextRows, statement.getResultSet());
+            assertTrue(statement.getMoreResults(KEEP_CURRENT_RESULT));
+            assertSame(rows, statement.getResultSet());
+            assertSame(generatedKeys, statement.getGeneratedKeys());
             assertFalse(closedRows.get());
             rows.close();
             assertTrue(rows.isClosed());
@@ -475,6 +483,8 @@ class ObservedConnectionTest {
 
     private static ResultSet rows(Statement[] owner, AtomicBoolean closed, SQLException unsupported) {
         return stub(ResultSet.class, (proxy, method, args) -> switch (method.getName()) {
+            case "equals" -> args[0] instanceof ResultSet;
+            case "hashCode" -> 1;
             case "getStatement" -> owner[0];
             case "close" -> {
                 closed.set(true);
