@@ -29,7 +29,7 @@ public final class InspectSqlDriver implements Driver {
     static {
         try {
             var driver = new InspectSqlDriver();
-            DriverManager.registerDriver(driver, () -> driver.closeRuntime(false));
+            DriverManager.registerDriver(driver, driver::closeRuntime);
         } catch (SQLException | RuntimeException e) {
             logStartupFailure(null, Failure.REGISTER_DRIVER, e);
         }
@@ -141,6 +141,7 @@ public final class InspectSqlDriver implements Driver {
             .eventLimits(configuration.getEventLimits())
             .eventLogger(eventLogger)
             .cacheAnalysis(true)
+            .cachePreparedAnalysis(true)
             .build();
     }
 
@@ -185,6 +186,10 @@ public final class InspectSqlDriver implements Driver {
                 eventLogger = null;
             }
         }
+    }
+
+    void closeRuntime() {
+        closeRuntime(false);
     }
 
     private void closeRuntime(boolean fromHook) {

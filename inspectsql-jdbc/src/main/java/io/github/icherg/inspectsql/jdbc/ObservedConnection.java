@@ -7,14 +7,15 @@ import io.github.icherg.inspectsql.core.observation.QueryMonitor;
 import io.github.icherg.inspectsql.core.observation.UpdateCounts;
 import org.jspecify.annotations.Nullable;
 
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.*;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.IntToLongFunction;
 
 /**
@@ -28,14 +29,17 @@ final class ObservedConnection {
         if (!monitor.canObserve()) {
             return delegate;
         }
+        return wrap(delegate, new MonitorObservation(monitor));
+    }
 
-        return wrapInterface(Connection.class, delegate, monitor, (proxy, method, args) -> {
+    static Connection wrap(Connection delegate, Observation observation) {
+        return wrapInterface(Connection.class, delegate, observation, (proxy, method, args) -> {
             var result = invoke(delegate, method, args);
             if (method.getName().equals("prepareStatement") && result instanceof PreparedStatement prepared) {
-                return wrapInterface(PreparedStatement.class, prepared, monitor, new StatementHandler(prepared, (Connection) proxy, delegate, monitor, (String) args[0]));
+                return wrapInterface(PreparedStatement.class, prepared, observation, new StatementHandler(prepared, (Connection) proxy, delegate, observation, (String) args[0]));
             }
             if (method.getName().equals("createStatement") && result instanceof Statement statement) {
-                return wrapInterface(Statement.class, statement, monitor, new StatementHandler(statement, (Connection) proxy, delegate, monitor, null));
+                return wrapInterface(Statement.class, statement, observation, new StatementHandler(statement, (Connection) proxy, delegate, observation, null));
             }
             return result;
         });
@@ -72,7 +76,7 @@ final class ObservedConnection {
         }
     }
 
-    private static <T> T wrapInterface(Class<T> type, T delegate, QueryMonitor monitor, InvocationHandler handler) {
+    private static <T> T wrapInterface(Class<T> type, T delegate, Observation observation, InvocationHandler handler) {
         try {
             return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
                 if (method.getDeclaringClass() == Object.class) {
@@ -92,8 +96,41 @@ final class ObservedConnection {
                 return handler.invoke(proxy, method, args);
             }));
         } catch (RuntimeException e) {
-            monitor.recordFailure(Failure.CREATE_JDBC_PROXY, e);
+            observation.recordFailure(Failure.CREATE_JDBC_PROXY, e);
             return delegate;
+        }
+    }
+
+    interface Observation {
+        boolean exceedsSqlLimit(@Nullable String sql);
+
+        void recordExecution(@Nullable String sql, boolean prepared, boolean oversized, long elapsedNanos, boolean failed, ExecutionDetails details);
+
+        void recordFailure(Failure operation, Throwable error);
+    }
+
+    private record MonitorObservation(QueryMonitor monitor) implements Observation {
+        @Override
+        public boolean exceedsSqlLimit(@Nullable String sql) {
+            return monitor.exceedsSqlLimit(sql);
+        }
+
+        @Override
+        public void recordExecution(@Nullable String sql, boolean prepared, boolean oversized, long elapsedNanos, boolean failed, ExecutionDetails details) {
+            if (oversized) {
+                monitor.recordOversizedExecution(elapsedNanos, failed, details);
+            }
+            else if (prepared) {
+                monitor.recordPreparedExecution(sql, elapsedNanos, failed, details);
+            }
+            else {
+                monitor.recordExecution(sql, elapsedNanos, failed, details);
+            }
+        }
+
+        @Override
+        public void recordFailure(Failure operation, Throwable error) {
+            monitor.recordFailure(operation, error);
         }
     }
 
@@ -101,19 +138,20 @@ final class ObservedConnection {
         private final Statement delegate;
         private final Connection connection;
         private final Connection driverConnection;
-        private final QueryMonitor monitor;
+        private final Observation observation;
         private final @Nullable String preparedSql;
         private final boolean oversizedPreparedSql;
-        private final List<WrappedResult> results = new ArrayList<>();
+        private final Map<ResultIdentity, WrappedResult> results = new HashMap<>();
+        private final ReferenceQueue<ResultSet> collectedWrappers = new ReferenceQueue<>();
         private long batchEntries;
         private boolean batchHasExplicitSql;
 
-        private StatementHandler(Statement delegate, Connection connection, Connection driverConnection, QueryMonitor monitor, @Nullable String preparedSql) {
+        private StatementHandler(Statement delegate, Connection connection, Connection driverConnection, Observation observation, @Nullable String preparedSql) {
             this.delegate = delegate;
             this.connection = connection;
             this.driverConnection = driverConnection;
-            this.monitor = monitor;
-            this.oversizedPreparedSql = monitor.exceedsSqlLimit(preparedSql);
+            this.observation = observation;
+            this.oversizedPreparedSql = observation.exceedsSqlLimit(preparedSql);
             this.preparedSql = oversizedPreparedSql ? null : preparedSql;
         }
 
@@ -150,10 +188,12 @@ final class ObservedConnection {
         private Object execute(Method method, Object[] args, Kind kind) throws Throwable {
             long entries = kind.isBatch() ? batchEntries : 0;
             String sql = preparedSql;
+            boolean prepared = preparedSql != null;
             boolean oversized = oversizedPreparedSql;
             if (kind.isBatch()) {
                 if (batchHasExplicitSql) {
                     sql = null;
+                    prepared = false;
                     oversized = false;
                 }
                 resetBatch();
@@ -161,6 +201,7 @@ final class ObservedConnection {
             else
                 if (method.getParameterCount() > 0) {
                     sql = (String) args[0];
+                    prepared = false;
                     oversized = false;
                 }
 
@@ -171,10 +212,10 @@ final class ObservedConnection {
             } catch (VirtualMachineError fatal) {
                 throw fatal;
             } catch (Throwable failure) {
-                record(sql, oversized, kind, System.nanoTime() - start, entries, null, failure);
+                record(sql, prepared, oversized, kind, System.nanoTime() - start, entries, null, failure);
                 throw failure;
             }
-            record(sql, oversized, kind, System.nanoTime() - start, entries, result, null);
+            record(sql, prepared, oversized, kind, System.nanoTime() - start, entries, result, null);
             return result;
         }
 
@@ -183,7 +224,7 @@ final class ObservedConnection {
             batchHasExplicitSql = false;
         }
 
-        private void record(@Nullable String sql, boolean oversized, Kind kind, long elapsed, long entries, @Nullable Object result, @Nullable Throwable failure) {
+        private void record(@Nullable String sql, boolean prepared, boolean oversized, Kind kind, long elapsed, long entries, @Nullable Object result, @Nullable Throwable failure) {
             try {
                 SQLException sqlFailure = failure instanceof SQLException error ? error : null;
                 if (kind.isBatch() && failure instanceof BatchUpdateException batchFailure) {
@@ -194,53 +235,86 @@ final class ObservedConnection {
                     entries = Math.max(entries, batchCounts.length);
                     counts = countBatchUpdates(batchCounts.length, index -> batchCounts[index]);
                 }
-                else
+                else {
                     if (kind.isBatch() && result instanceof long[] batchCounts) {
                         entries = Math.max(entries, batchCounts.length);
                         counts = countBatchUpdates(batchCounts.length, index -> batchCounts[index]);
                     }
-                    else
+                    else {
                         if (result instanceof Number count && count.longValue() >= 0) {
                             counts = new UpdateCounts(count.longValue(), 1, 0, 0);
                         }
-                var details = new ExecutionDetails(kind, sqlFailure == null ? null : sqlFailure.getSQLState(),
-                    sqlFailure == null ? null : sqlFailure.getErrorCode(), entries, counts);
-                if (oversized) {
-                    monitor.recordOversizedExecution(elapsed, failure != null, details);
-                } else {
-                    monitor.recordExecution(sql, elapsed, failure != null, details);
+                    }
                 }
+                var details = new ExecutionDetails(
+                    kind,
+                    sqlFailure == null ? null : sqlFailure.getSQLState(),
+                    sqlFailure == null ? null : sqlFailure.getErrorCode(),
+                    entries,
+                    counts);
+                observation.recordExecution(sql, prepared, oversized, elapsed, failure != null, details);
             } catch (RuntimeException e) {
-                monitor.recordFailure(Failure.CAPTURE_EXECUTION, e);
+                observation.recordFailure(Failure.CAPTURE_EXECUTION, e);
             }
         }
 
         private synchronized ResultSet wrapResult(ResultSet rows, Statement statement) {
-            // A live result can be returned again by a driver getter. Keep its wrapper identity
-            // without retaining result sets from previous executions or KEEP_CURRENT_RESULT.
-            var iterator = results.iterator();
-            while (iterator.hasNext()) {
-                var cached = iterator.next();
-                var wrapper = cached.wrapper().get();
-                if (wrapper == null) {
-                    iterator.remove();
-                }
-                else
-                    if (cached.delegate().get() == rows) {
-                        return wrapper;
-                    }
+            WrappedResult collected;
+            while ((collected = (WrappedResult) collectedWrappers.poll()) != null) {
+                // The driver may have returned these rows again before the old reference was enqueued.
+                results.remove(collected.identity, collected);
             }
-            var wrapper = wrapInterface(ResultSet.class, rows, monitor, (proxy, method, args) -> {
+
+            var identity = new ResultIdentity(rows);
+            var cached = results.get(identity);
+            if (cached != null) {
+                var wrapper = cached.get();
+                if (wrapper != null) {
+                    return wrapper;
+                }
+                identity = cached.identity;
+            }
+
+            var wrapper = wrapInterface(ResultSet.class, rows, observation, (proxy, method, args) -> {
                 var result = ObservedConnection.invoke(rows, method, args);
                 return method.getName().equals("getStatement") && result == delegate ? statement : result;
             });
             if (wrapper != rows) {
-                results.add(new WrappedResult(new WeakReference<>(rows), new WeakReference<>(wrapper)));
+                results.put(identity, new WrappedResult(identity, wrapper, collectedWrappers));
             }
             return wrapper;
         }
     }
 
-    private record WrappedResult(WeakReference<ResultSet> delegate, WeakReference<ResultSet> wrapper) {
+    private static final class ResultIdentity extends WeakReference<ResultSet> {
+        private final int hash;
+
+        private ResultIdentity(ResultSet rows) {
+            super(rows);
+            hash = System.identityHashCode(rows);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            var rows = get();
+            return rows != null && other instanceof ResultIdentity identity && identity.refersTo(rows);
+        }
+    }
+
+    private static final class WrappedResult extends WeakReference<ResultSet> {
+        private final ResultIdentity identity;
+
+        private WrappedResult(ResultIdentity identity, ResultSet wrapper, ReferenceQueue<ResultSet> collectedWrappers) {
+            super(wrapper, collectedWrappers);
+            this.identity = identity;
+        }
     }
 }

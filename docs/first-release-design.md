@@ -204,6 +204,16 @@ normalized statements. The default cache holds findings for up to 256 patterns
 and accepts SQL up to 4,096 UTF-16 code units. It stores pattern IDs and
 successful inspector results. Parsing failures have no pattern ID, and failed
 inspections retry on the next execution. Diagnostics count evictions.
+
+The worker also keeps an independent, least-recently-used cache of complete
+analysis for exact prepared SQL templates from the same source. A hit bypasses
+parsing, fingerprinting, and inspection. Each invocation still contributes its
+own timing and outcome. Cache entries contain the prepared SQL text and its
+successful analysis. Bound values stay with the JDBC driver. Ordinary SQL,
+oversized templates, and unsuccessful analysis stay outside this cache.
+`QuerySnapshot.preparedCache()` exposes lookup and eviction counts plus live
+entry and SQL-character counts. The worker releases the entries on shutdown.
+
 SQL longer than the configured input limit, 131,072 UTF-16 code units by default,
 is grouped under `SQL_TOO_LARGE` without
 retaining the text for analysis.
@@ -408,7 +418,8 @@ The snapshot API supports application-controlled inspection and export.
 | `inspectsql.observation.shutdown-timeout` | `PT5S` | Positive ISO-8601 time budget for draining observations, final reporting, and diagnostics. |
 | `inspectsql.observation.max-sql-characters` | `131072` | Maximum SQL input size for analysis in UTF-16 code units. |
 | `inspectsql.observation.max-cached-sql-characters` | `4096` | Maximum SQL length eligible for caching, in UTF-16 code units. |
-| `inspectsql.observation.max-cache-entries` | `256` | Maximum patterns with cached inspector results per source. Set to `0` to disable caching. |
+| `inspectsql.observation.max-cache-entries` | `256` | Maximum patterns with cached inspector results per source. Set to `0` to disable inspector caching. |
+| `inspectsql.observation.max-prepared-cache-entries` | `256` | Maximum cached prepared templates per source. Set to `0` to disable prepared-template caching. |
 | `inspectsql.observation.max-inspections-per-pattern` | `64` | Maximum distinct findings retained per pattern. |
 | `inspectsql.report.enabled` | `true` | Controls automatic output independently of observation. |
 | `inspectsql.report.destination` | `stdout` | Selects `stdout`, `stderr`, or `file`. |

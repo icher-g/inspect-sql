@@ -26,6 +26,7 @@ public final class QueryMonitor implements AutoCloseable {
     private final @Nullable EventLogger eventLogger;
     private final Thread worker;
     private final ObservationLog diagnostics;
+    private final PreparedTemplateCache preparedCache;
 
     private final Object mailbox = new Object();
     private final ArrayDeque<Observation> pending = new ArrayDeque<>();
@@ -56,6 +57,7 @@ public final class QueryMonitor implements AutoCloseable {
         var observationLimits = builder.observationLimits;
         if (observationLimits == null || !observationLimits.isValid()) {
             this.limits = Configuration.defaults().getObservationLimits();
+            this.preparedCache = new PreparedTemplateCache(0);
             this.worker = null;
             accepting = false;
             stopped = true;
@@ -63,6 +65,7 @@ public final class QueryMonitor implements AutoCloseable {
         }
         else {
             this.limits = observationLimits;
+            this.preparedCache = new PreparedTemplateCache(builder.cachePreparedAnalysis ? limits.maxPreparedCacheEntries() : 0);
             boolean cacheAnalysis = builder.cacheAnalysis;
             Thread started;
             try {
@@ -116,10 +119,21 @@ public final class QueryMonitor implements AutoCloseable {
      * Offers an observation without waiting for queue space or running analysis on this thread.
      */
     public boolean recordExecution(@Nullable String sql, long elapsedNanos, boolean failed, ExecutionDetails details) {
+        return recordExecution(sql, false, elapsedNanos, failed, details);
+    }
+
+    /**
+     * Offers an execution of the SQL template originally supplied to a prepared statement.
+     */
+    public boolean recordPreparedExecution(@Nullable String template, long elapsedNanos, boolean failed, ExecutionDetails details) {
+        return recordExecution(template, true, elapsedNanos, failed, details);
+    }
+
+    private boolean recordExecution(@Nullable String sql, boolean prepared, long elapsedNanos, boolean failed, ExecutionDetails details) {
         if (exceedsSqlLimit(sql)) {
             return recordOversizedExecution(elapsedNanos, failed, details);
         }
-        return enqueue(sql, false, elapsedNanos, failed, details);
+        return enqueue(sql, prepared, false, elapsedNanos, failed, details);
     }
 
     /**
@@ -133,10 +147,10 @@ public final class QueryMonitor implements AutoCloseable {
      * Records an oversized statement's JDBC outcome without retaining its text.
      */
     public boolean recordOversizedExecution(long elapsedNanos, boolean failed, ExecutionDetails details) {
-        return enqueue(null, true, elapsedNanos, failed, details);
+        return enqueue(null, false, true, elapsedNanos, failed, details);
     }
 
-    private boolean enqueue(@Nullable String sql, boolean oversized, long elapsedNanos, boolean failed, ExecutionDetails details) {
+    private boolean enqueue(@Nullable String sql, boolean prepared, boolean oversized, long elapsedNanos, boolean failed, ExecutionDetails details) {
         Objects.requireNonNull(details);
         synchronized (mailbox) {
             if (!accepting) {
@@ -153,7 +167,7 @@ public final class QueryMonitor implements AutoCloseable {
                 diagnostics.record(ObservationLog.Code.QUEUE_FULL);
                 return false;
             }
-            pending.addLast(new Observation(sql, oversized, elapsedNanos, failed, Instant.now(), details));
+            pending.addLast(new Observation(sql, prepared, oversized, elapsedNanos, failed, Instant.now(), details));
             accepted++;
             mailbox.notifyAll();
             return true;
@@ -167,7 +181,8 @@ public final class QueryMonitor implements AutoCloseable {
                 delivery = new Delivery(accepted, processed, dropped, abandoned);
             }
             return new QuerySnapshot(
-                runtimeId, Instant.now(),
+                runtimeId,
+                Instant.now(),
                 catalog,
                 copyStatistics(statistics),
                 copyStatistics(unavailable),
@@ -178,7 +193,9 @@ public final class QueryMonitor implements AutoCloseable {
                 analysisRevision,
                 List.copyOf(events),
                 evictedEvents,
-                suppressedEventLogs);
+                suppressedEventLogs,
+                preparedCache.snapshot()
+            );
         }
     }
 
@@ -249,7 +266,9 @@ public final class QueryMonitor implements AutoCloseable {
                 : analyzer;
             Observation observation;
             while ((observation = take()) != null) {
-                var analysis = analyze(observation, workerAnalyzer);
+                var template = preparedCache.key(observation, limits.maxCachedSqlCharacters());
+                var cached = template == null ? null : preparedCache.find(template);
+                var analysis = cached == null ? analyze(observation, workerAnalyzer) : cached;
                 ExecutionEvent event;
                 synchronized (statsLock) {
                     synchronized (mailbox) {
@@ -258,6 +277,9 @@ public final class QueryMonitor implements AutoCloseable {
                         }
                         event = aggregate(observation, analysis);
                         processed++;
+                    }
+                    if (template != null) {
+                        preparedCache.record(template, cached != null, analysis);
                     }
                 }
                 if (event != null && eventLogger != null) {
@@ -269,10 +291,13 @@ public final class QueryMonitor implements AutoCloseable {
         } catch (RuntimeException e) {
             diagnostics.recordFailure(Failure.RUN_OBSERVATION_WORKER, e);
         } finally {
-            synchronized (mailbox) {
-                accepting = false;
-                stopped = true;
-                discardPending();
+            synchronized (statsLock) {
+                preparedCache.clear();
+                synchronized (mailbox) {
+                    accepting = false;
+                    stopped = true;
+                    discardPending();
+                }
             }
             diagnostics.close(Duration.ZERO);
         }
@@ -360,8 +385,7 @@ public final class QueryMonitor implements AutoCloseable {
         return retainEvent(observation, null, reason, false);
     }
 
-    private @Nullable ExecutionEvent retainEvent(Observation observation, @Nullable String patternId,
-                                                  @Nullable Reason unavailable, boolean catalogOverflow) {
+    private @Nullable ExecutionEvent retainEvent(Observation observation, @Nullable String patternId, @Nullable Reason unavailable, boolean catalogOverflow) {
         boolean slow = observation.elapsedNanos() >= eventLimits.slowThreshold().toNanos();
         if (!slow && !observation.failed()) {
             return null;
@@ -385,6 +409,7 @@ public final class QueryMonitor implements AutoCloseable {
         private EventLimits eventLimits = Configuration.defaults().getEventLimits();
         private @Nullable EventLogger eventLogger;
         private boolean cacheAnalysis;
+        private boolean cachePreparedAnalysis;
 
         private Builder(ObservationLog diagnostics, SqlAnalyzer analyzer) {
             this.diagnostics = Objects.requireNonNull(diagnostics);
@@ -414,12 +439,68 @@ public final class QueryMonitor implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Enables reuse of complete prepared-template analysis for a deterministic analyzer with fixed settings.
+         */
+        public Builder cachePreparedAnalysis(boolean enabled) {
+            this.cachePreparedAnalysis = enabled;
+            return this;
+        }
+
         public QueryMonitor build() {
             return new QueryMonitor(this);
         }
     }
 
-    private record Observation(@Nullable String sql, boolean oversized, long elapsedNanos, boolean failed, Instant completedAt, ExecutionDetails details) {
+    private record Observation(@Nullable String sql, boolean prepared, boolean oversized, long elapsedNanos, boolean failed, Instant completedAt, ExecutionDetails details) {
+    }
+
+    private static final class PreparedTemplateCache {
+        // Only the worker accesses entries. Entry count and metrics are published under statsLock.
+        private final LinkedHashMap<String, QueryAnalysis.Available> entries = new LinkedHashMap<>(16, 0.75f, true);
+        private final int capacity;
+        private long hits;
+        private long misses;
+        private long evictions;
+        private long retainedSqlCharacters;
+
+        private PreparedTemplateCache(int capacity) {
+            this.capacity = capacity;
+        }
+
+        private @Nullable String key(Observation observation, int maxSqlCharacters) {
+            var sql = observation.sql();
+            return capacity > 0 && observation.prepared() && sql != null && sql.length() <= maxSqlCharacters ? sql : null;
+        }
+
+        private QueryAnalysis.@Nullable Available find(String template) {
+            return entries.get(template);
+        }
+
+        private void record(String template, boolean hit, @Nullable QueryAnalysis analysis) {
+            if (hit) {
+                hits++;
+                return;
+            }
+            misses++;
+            if (analysis instanceof QueryAnalysis.Available available && available.inspectorFailures() == 0) {
+                if (entries.size() == capacity) {
+                    retainedSqlCharacters -= entries.pollFirstEntry().getKey().length();
+                    evictions++;
+                }
+                entries.put(template, available);
+                retainedSqlCharacters += template.length();
+            }
+        }
+
+        private PreparedCache snapshot() {
+            return new PreparedCache(hits, misses, evictions, entries.size(), retainedSqlCharacters);
+        }
+
+        private void clear() {
+            entries.clear();
+            retainedSqlCharacters = 0;
+        }
     }
 
     private static final class InvocationTotals {

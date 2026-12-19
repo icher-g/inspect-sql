@@ -223,11 +223,12 @@ observations, omitted findings, and event evictions.
 
 With the default input limit, SQL over 131,072 UTF-16 code units still runs through JDBC and contributes
 timing and outcome statistics under `SQL_TOO_LARGE`. The monitor skips analysis
-and retains no text for those executions. The JDBC analysis worker parses each
-statement and caches structural findings by normalized pattern ID for up to 256
-patterns per source by default. Statements up to 4,096 UTF-16 code units
-are eligible by default. Inspectors that use literal values run for each
-execution. Diagnostics count cache evictions as `ANALYSIS_CACHE_EVICTED`.
+and retains no text for those executions. The JDBC worker reuses successful
+analysis of exact prepared SQL templates, with up to 256 templates per source
+by default. It also caches eligible findings by normalized pattern ID, which
+allows reuse across different SQL texts. Both caches accept SQL up to 4,096
+UTF-16 code units by default. Set `inspectsql.observation.max-prepared-cache-entries=0`
+to disable prepared-template reuse independently.
 Set the `inspectsql.observation.*` JVM properties to tune these limits.
 [Observation settings](docs/first-release-design.md#deployment-configuration)
 
@@ -235,6 +236,27 @@ Set the `inspectsql.observation.*` JVM properties to tune these limits.
 outside observation. `unwrap` and `isWrapperFor` recognize JDBC interfaces
 implemented by the wrapper and delegate other requests to the driver. Calls
 through a native object returned for a vendor interface can bypass observation.
+
+### Load and observation coverage
+
+In a local H2 benchmark, InspectSQL processed every observation at **40,000 JDBC
+calls per second across four clients** in two 30-second runs, for 2.4 million
+observations total. The clients shared one source and repeatedly executed one
+prepared query with different bind values. The runs used a warm prepared-template
+cache, the default 256-entry queue, and disabled report generation. Both runs at
+80,000 calls per second recorded drops. [Benchmark results and reproduction](inspectsql-benchmarks/README.md#observation-capacity-under-paced-load)
+
+The rate your application can sustain depends on how much analysis each query
+needs, how often templates are reused, and how bursty submissions are. With an
+empty 256-entry queue, a worker pause of about 3.2 ms can fill it at 80,000 calls
+per second. A larger `inspectsql.observation.queue-capacity` provides more room
+for short bursts. The worker still has to keep up over time.
+
+To check coverage at your expected load, compare the observation counters in
+reports or `QuerySnapshot.delivery()` before the run and after the queue drains.
+Full coverage means `dropped` and `abandoned` stayed flat and the increase in
+`processed` matches the increase in `accepted`. `QUEUE_FULL` in the diagnostic
+log identifies drops caused by a full queue.
 
 ## Hibernate with HikariCP
 
@@ -288,6 +310,7 @@ inspect the diagnostic log. Use `mvn -Ppostgresql-it verify` for the opt-in
 - `inspectsql-jdbc`: JDBC driver integration and internal JDBC wrappers, depending on core.
 - `inspectsql-simulator`: runnable JDBC workload for manual testing.
 - `inspectsql-it`: Hibernate and HikariCP coverage on H2 and opt-in PostgreSQL tests.
+- [Opt-in JDBC overhead benchmarks](inspectsql-benchmarks/README.md) run with JMH.
 - [First-release design](docs/first-release-design.md): scope, architecture, milestones, and release gates.
 - [First-release user stories on GitHub](https://github.com/icher-g/inspect-sql/issues) with acceptance criteria for each milestone.
 
