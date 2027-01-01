@@ -7,7 +7,7 @@ From the repository root, build and run the simulator:
 
 ```shell
 mvn -pl inspectsql-simulator -am package
-java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-app.jar
 ```
 
 The driver creates or refreshes `inspectsql.html` in the working directory
@@ -50,7 +50,7 @@ into the HTML report's pattern search to find the query and its statistics.
 To save the warnings, redirect standard error:
 
 ```shell
-java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar 2> simulator-warnings.log
+java -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-app.jar 2> simulator-warnings.log
 ```
 
 Set `-Dinspectsql.events.log.enabled=false` to disable the warnings or
@@ -61,7 +61,7 @@ Set `-Dinspectsql.events.log.enabled=false` to disable the warnings or
 To print the text report to standard output, select text:
 
 ```shell
-java "-Dinspectsql.report.format=text" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+java "-Dinspectsql.report.format=text" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-app.jar
 ```
 
 Open `inspectsql.html` from the working directory in a browser. Search by full
@@ -78,7 +78,7 @@ set the driver's format, file destination, and path. Each publication
 atomically replaces the report.
 
 ```shell
-java "-Dinspectsql.report.format=json" "-Dinspectsql.report.destination=file" "-Dinspectsql.report.file=inspectsql.json" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+java "-Dinspectsql.report.format=json" "-Dinspectsql.report.destination=file" "-Dinspectsql.report.file=inspectsql.json" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-app.jar
 ```
 
 SQM 0.5.2 reports `EXPLAIN` as `WARN UNSUPPORTED_SQL` in
@@ -89,7 +89,7 @@ An omitted or blank setting uses `inspectsql-<source>-diagnostics.log`.
 To run the same application without observation, use the native JDBC URL:
 
 ```shell
-java "-Dsimulator.jdbc.url=jdbc:h2:mem:inspectsql_simulator" "-Dinspectsql.diagnostics.file=inspectsql-simulator/target/plain.log" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
+java "-Dsimulator.jdbc.url=jdbc:h2:mem:inspectsql_simulator" "-Dinspectsql.diagnostics.file=inspectsql-simulator/target/plain.log" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-app.jar
 ```
 
 The workload also runs through the native driver. Reports require an

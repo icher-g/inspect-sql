@@ -5,10 +5,12 @@
     <parent>
         <groupId>io.github.icher-g</groupId>
         <artifactId>inspectsql-parent</artifactId>
-        <version>0.1.0-SNAPSHOT</version>
+        <version>0.1.0</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
     <artifactId>inspectsql-jdbc</artifactId>
+    <name>InspectSQL JDBC</name>
+    <description>JDBC driver for opt-in SQL observation and reporting.</description>
     <dependencies>
         <dependency>
             <groupId>io.github.icher-g</groupId>

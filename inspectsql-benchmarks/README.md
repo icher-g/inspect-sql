@@ -215,3 +215,18 @@ before measurement. The default cache processed about 17 times as many
 observations per second as the disabled case. Hibernate throughput varied
 between forks. The transaction rates describe the load offered in this local
 test, and the hit rates reflect the test's finite set of query shapes.
+
+## SQM 0.5.2 cache measurements
+
+Measured with InspectSQL commits `1ebff89` (SQM 0.5.1) and `8473acb` (SQM 0.5.2), Temurin JDK 21.0.10, H2 2.5.252, and a fixed 512 MiB heap on Windows 11. The paced JDBC tests used four clients, a 256-entry observation queue, one recurring prepared lookup, and disabled report publication. Each trial measured 15 seconds after a six-second warmup.
+
+| SQM | Cache configuration | Trials | Actual calls/s | Processed observations/s | Dropped / submitted |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0.5.1 | Prepared cache off | 2 | 39,947 | 33,411 | 195,593 / 1,198,404 (16.32%) |
+| 0.5.2 | Both enabled | 2 | 40,000 | 40,000 | 0 / 1,200,000 (0%) |
+| 0.5.2 | Prepared cache off | 2 | 40,000 | 35,820 | 125,291 / 1,200,000 (10.44%) |
+| 0.5.2 | Both off | 2 | 40,000 | 33,388 | 198,116 / 1,200,000 (16.51%) |
+
+With SQM 0.5.2 in the closed-loop Hibernate/HikariCP workload, the worker processed 53,239 observations/s with both caches enabled and 5,940 observations/s with prepared caching disabled. Each setting ran in two forks with six seconds each of warmup and measurement per fork. All 33 templates fit in the enabled cache. Client transaction rate varied across forks and describes offered load. The zero-drop result applies to the paced repeated-query fixture.
+
+Use the [paced command above](#observation-capacity-under-paced-load) with arguments `40000 6 15`. Set `inspectsql.observation.max-prepared-cache-entries=0` for the prepared-cache-off case. Also set `inspectsql.observation.max-cache-entries=0` for the both-off case.

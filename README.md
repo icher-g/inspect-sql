@@ -308,6 +308,9 @@ Run the [simulator](inspectsql-simulator/README.md) to see the JDBC wiring and
 inspect the diagnostic log. Use `mvn -Ppostgresql-it verify` for the opt-in
 [PostgreSQL integration suite](inspectsql-it/README.md).
 
+See the [0.1.0 release notes](docs/release-0.1.0.md) for compatibility and
+measurements, and the [release guide](docs/releasing.md) for bundle preparation.
+
 ## Layout
 
 - `inspectsql-core`: processing, SQM analysis, diagnostics, aggregation, and snapshots.
@@ -323,3 +326,7 @@ prefix delegates to the driver named in the rest of the URL. Analysis uses the
 matching SQM dialect when available and ANSI otherwise. Framework-specific adapters,
 live dashboards, N+1 detection, percentiles, and SQL rewriting are outside the
 first release scope.
+
+## License
+
+InspectSQL is distributed under the [MIT License](LICENSE).

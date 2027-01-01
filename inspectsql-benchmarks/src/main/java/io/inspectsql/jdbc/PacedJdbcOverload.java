@@ -1,5 +1,6 @@
 package io.inspectsql.jdbc;
 
+import io.inspectsql.core.configuration.Configuration;
 import io.inspectsql.core.observation.QuerySnapshot;
 
 import java.sql.SQLException;
@@ -141,7 +142,8 @@ public final class PacedJdbcOverload {
         long processed = finalDelivery.processed() - initial.processed();
         long hits = drained.preparedCache().hits() - before.preparedCache().hits();
         long misses = drained.preparedCache().misses() - before.preparedCache().misses();
-        if (accepted + dropped != phase.submitted() || hits + misses != accepted || drained.catalog().size() != 1 || finalDelivery.abandoned() != 0) {
+        long expectedCacheLookups = Configuration.fromSystemProperties().getObservationLimits().maxPreparedCacheEntries() == 0 ? 0 : accepted;
+        if (accepted + dropped != phase.submitted() || hits + misses != expectedCacheLookups || drained.catalog().size() != 1 || finalDelivery.abandoned() != 0) {
             throw new IllegalStateException("Paced operations do not match observation or cache accounting");
         }
         var format = "PACED target=%d seconds=%d scheduled=%d offered=%d skipped=%d accepted=%d processed=%d dropped=%d pending=%d hits=%d misses=%d retained=%d minSecond=%d maxSecond=%d%n";
