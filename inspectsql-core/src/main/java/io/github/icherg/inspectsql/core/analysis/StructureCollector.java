@@ -42,7 +42,7 @@ public final class StructureCollector {
             protected Void defaultResult() {
                 return null;
             }
-        }.accept(root);
+        }.walk(root);
         return Collections.unmodifiableMap(counts);
     }
 }

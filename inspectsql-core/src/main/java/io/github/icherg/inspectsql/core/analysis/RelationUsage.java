@@ -15,7 +15,7 @@ public record RelationUsage(String schema, String name, Access access) {
 
     public static List<RelationUsage> collect(QueryPattern pattern) {
         var collector = new Collector(pattern.dialect());
-        collector.accept(pattern.statement());
+        collector.walk(pattern.statement());
         return collector.relations.entrySet().stream()
             .map(entry -> new RelationUsage(entry.getKey().schema(), entry.getKey().name(), entry.getValue()))
             .sorted(Comparator.comparing(RelationUsage::displayName))
