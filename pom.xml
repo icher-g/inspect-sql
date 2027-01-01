@@ -17,7 +17,7 @@
     </modules>
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
-        <sqm.version>0.5.1</sqm.version>
+        <sqm.version>0.5.2</sqm.version>
         <jackson.version>2.21.10</jackson.version>
         <commons-codec.version>1.23.0</commons-codec.version>
         <jspecify.version>1.0.0</jspecify.version>

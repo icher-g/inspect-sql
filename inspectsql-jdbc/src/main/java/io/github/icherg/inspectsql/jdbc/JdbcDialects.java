@@ -17,6 +17,7 @@ import io.sqm.parser.sqlserver.spi.SqlServerSpecs;
 import io.sqm.render.ansi.spi.AnsiDialect;
 import io.sqm.render.mysql.spi.MySqlDialect;
 import io.sqm.render.oracle.spi.OracleDialect;
+import io.sqm.render.postgresql.OrdinalParamExprRenderer;
 import io.sqm.render.postgresql.spi.PostgresDialect;
 import io.sqm.render.sqlserver.spi.SqlServerDialect;
 
@@ -34,7 +35,7 @@ final class JdbcDialects {
         SqlDialectId.ANSI, AnsiDialect::new,
         SqlDialectId.MYSQL, MySqlDialect::new,
         SqlDialectId.ORACLE, OracleDialect::new,
-        SqlDialectId.POSTGRESQL, PostgresDialect::new,
+        SqlDialectId.POSTGRESQL, () -> new PostgresDialect(new OrdinalParamExprRenderer()),
         SqlDialectId.SQLSERVER, SqlServerDialect::new)));
 
     private static final Map<SqlDialectId, ParserProfile> PROFILES = Map.of(

@@ -47,7 +47,7 @@ reporting path as other JDBC applications.
 
 ```java
 var parsers = new Parsers(Map.of(SqlDialectId.POSTGRESQL, PostgresSpecs::new));
-var renderers = new Renderers(Map.of(SqlDialectId.POSTGRESQL, PostgresDialect::new));
+var renderers = new Renderers(Map.of(SqlDialectId.POSTGRESQL, () -> new PostgresDialect(new OrdinalParamExprRenderer())));
 var profile = new DialectProfile(SqlDialectId.POSTGRESQL, "18.0");
 var sql = "SELECT * FROM orders WHERE id = 123";
 var analysis = new QueryAnalyzer(profile, parsers).analyze(sql);
@@ -66,6 +66,10 @@ Configure parameterized SQL with `new QueryRenderer(renderers, hintDisplay)`.
 comment at the statement or table reference for each removed hint.
 `HintDisplay.REMOVE` omits hints silently. `HintDisplay.PRESERVE` renders the
 parsed hints in the selected SQM dialect, including their argument values.
+SQM 0.5.2 recognizes PostgreSQL `pg_hint_plan` hints on `SELECT` statements.
+The JDBC driver and the PostgreSQL renderer configuration above preserve explicit
+`$1`, `$2`, and subsequent ordinals in reports. JDBC parameters and normalized
+literals render as `?`.
 
 For reports that explicitly allow original SQL, construct the renderer with
 `QueryRenderer.Display.INCLUDE_ORIGINAL` and call `renderOriginal` with the SQL

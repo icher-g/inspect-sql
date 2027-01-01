@@ -81,7 +81,7 @@ atomically replaces the report.
 java "-Dinspectsql.report.format=json" "-Dinspectsql.report.destination=file" "-Dinspectsql.report.file=inspectsql.json" -jar inspectsql-simulator/target/inspectsql-simulator-0.1.0-SNAPSHOT-app.jar
 ```
 
-SQM 0.5.1 reports `EXPLAIN` as `WARN UNSUPPORTED_SQL` in
+SQM 0.5.2 reports `EXPLAIN` as `WARN UNSUPPORTED_SQL` in
 `inspectsql-h2-diagnostics.log` in the working directory. Set
 `-Dinspectsql.diagnostics.file=<path>` to select another diagnostics file.
 An omitted or blank setting uses `inspectsql-<source>-diagnostics.log`.

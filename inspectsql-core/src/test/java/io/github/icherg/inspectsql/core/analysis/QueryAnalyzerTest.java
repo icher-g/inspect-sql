@@ -5,6 +5,7 @@ import io.sqm.core.AnonymousParamExpr;
 import io.sqm.core.InsertStatement;
 import io.sqm.core.LiteralExpr;
 import io.sqm.core.QualifiedStarSelectItem;
+import io.sqm.core.RowListExpr;
 import io.sqm.core.SelectQuery;
 import io.sqm.core.StarSelectItem;
 import io.sqm.core.Statement;
@@ -50,7 +51,7 @@ class QueryAnalyzerTest {
         assertEquals(pattern, variant);
         assertEquals(pattern, prepared);
         assertEquals(SqlDialectId.POSTGRESQL, pattern.dialect());
-        assertTrue(pattern.id().matches("postgresql:v1:[0-9a-f]{64}"));
+        assertEquals("postgresql:v1:8c8ced8577f8a198fc417720679fc6c1a6078191038a9f3eff899c40b40b89dc", pattern.id());
         assertTrue(render(pattern).contains("balance = ? AND status = ?"));
     }
 
@@ -201,6 +202,17 @@ class QueryAnalyzerTest {
     }
 
     @Test
+    void countsTheRootAndTheRowListInsideAValuesTable() {
+        var pattern = pattern(analyzer, "SELECT t.id FROM (VALUES (42), (43)) AS t(id)");
+        var collector = new StructureCollector(List.of(
+            new CounterCollector("queries", SelectQuery.class::isInstance),
+            new CounterCollector("row_lists", RowListExpr.class::isInstance),
+            new CounterCollector("parameters", AnonymousParamExpr.class::isInstance)));
+
+        assertEquals(Map.of("queries", 1L, "row_lists", 1L, "parameters", 2L), collector.collect(pattern.statement()));
+    }
+
+    @Test
     void findsWildcardProjectionsAndCartesianJoinsAcrossQueryBlocks() {
         var inspectingAnalyzer = new QueryAnalyzer(POSTGRES, PARSERS,
             builtInInspectors(Configuration.defaults()));
@@ -315,7 +327,7 @@ class QueryAnalyzerTest {
         var preserveHints = new QueryRenderer(RENDERERS, QueryRenderer.HintDisplay.PRESERVE);
 
         assertNotEquals(hinted.id(), unhinted.id());
-        assertTrue(hinted.id().matches("mysql:v2:[0-9a-f]{64}"));
+        assertEquals("mysql:v2:8518bc1648b9e9a97055c38005da8106ebafbac2ea9512c262553310f0eae1ea", hinted.id());
         assertNotEquals(hinted.id(), pattern(mysqlAnalyzer, original.replace("1000", "2000")).id());
         assertEquals(hinted.id(), pattern(mysqlAnalyzer, original.replace("123456", "654321")).id());
         assertEquals(withoutHint, removeHints.render(hinted).orElseThrow());
@@ -327,6 +339,29 @@ class QueryAnalyzerTest {
         assertTrue(renderer.renderOriginal(original).isEmpty());
         var withOriginal = new QueryRenderer(RENDERERS, QueryRenderer.Display.INCLUDE_ORIGINAL, QueryRenderer.HintDisplay.REMOVE);
         assertEquals(original, withOriginal.renderOriginal(original).orElseThrow());
+    }
+
+    @Test
+    void analyzesPostgresHintsAndAppliesDisplayPoliciesWithASharedDialect() {
+        var dialect = new PostgresDialect();
+        var renderers = new Renderers(Map.of(SqlDialectId.POSTGRESQL, () -> dialect));
+        var mark = new QueryRenderer(renderers);
+        var remove = new QueryRenderer(renderers, QueryRenderer.HintDisplay.REMOVE);
+        var preserve = new QueryRenderer(renderers, QueryRenderer.HintDisplay.PRESERVE);
+        var hint = "/*+ Leading((orders customers)) Rows(orders customers +10) */";
+        var query = "SELECT orders.id FROM orders JOIN customers ON orders.id = customers.id WHERE orders.id = 123456";
+        var hinted = pattern(analyzer, hint + " " + query);
+        var unhinted = pattern(analyzer, query);
+        var withoutHint = render(unhinted);
+
+        assertTrue(hinted.hasHints());
+        assertNotEquals(unhinted.id(), hinted.id());
+        assertEquals(hinted.id(), id(query.replace("SELECT ", "SELECT " + hint + " ")));
+        assertEquals(hinted.id(), id(hint + " " + query.replace("123456", "987654")));
+        assertNotEquals(hinted.id(), id(hint.replace("+10", "+20") + " " + query));
+        assertEquals(withoutHint.replace("SELECT ", "SELECT /* hint removed */ /* hint removed */ "), mark.render(hinted).orElseThrow());
+        assertEquals(withoutHint, remove.render(hinted).orElseThrow());
+        assertEquals(withoutHint.replace("SELECT ", "SELECT " + hint + " "), preserve.render(hinted).orElseThrow());
     }
 
     @Test
@@ -375,6 +410,7 @@ class QueryAnalyzerTest {
         var values = assertInstanceOf(ValuesTable.class, query.from());
         assertEquals("t", values.alias().value());
         assertEquals("id", values.columnAliases().getFirst().value());
+        assertEquals("postgresql:v1:bb03a51127a47516b5b23f25c23f0fd51eb67bd40e6d52c14471a5e10c80ef25", pattern.id());
         assertEquals(pattern.id(), pattern(analyzer, "SELECT t.id FROM (VALUES (99)) AS t(id)").id());
     }
 
@@ -396,8 +432,7 @@ class QueryAnalyzerTest {
     @ValueSource(strings = {
         "CREATE TABLE undisclosed_name (id INTEGER)",
         "SELECT id FROM orders WHERE status = 'undisclosed_value",
-        "SELECT 1; SELECT 'undisclosed_value'",
-        "/*+ SeqScan(orders) */ SELECT id FROM orders"
+        "SELECT 1; SELECT 'undisclosed_value'"
     })
     void unsupportedSqmInputReturnsOnlyAReason(String sql) {
         assertEquals(new QueryAnalysis.Unavailable(UNSUPPORTED_SQL), analyzer.analyze(sql));

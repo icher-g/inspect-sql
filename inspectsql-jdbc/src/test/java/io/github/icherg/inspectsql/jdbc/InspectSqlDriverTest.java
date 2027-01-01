@@ -81,6 +81,18 @@ class InspectSqlDriverTest {
     }
 
     @Test
+    void rendersPostgresOrdinalsAlongsideJdbcParametersAndRedactsHints() {
+        var analyzer = JdbcDialects.analyzerFor("postgresql", List.of());
+        var available = assertInstanceOf(QueryAnalysis.Available.class, analyzer.analyze("""
+            SELECT /*+ SeqScan(orders) */ id FROM orders
+            WHERE id = $1 OR related_id = $1 OR parent_id = $2 OR tenant_id=? OR status = 'private'
+            """));
+        var sql = JdbcDialects.RENDERER.render(available.pattern()).orElseThrow().replaceAll("\\s+", " ");
+
+        assertEquals("SELECT /* hint removed */ id FROM orders WHERE id = $1 OR related_id = $1 OR parent_id = $2 OR tenant_id = ? OR status = ?", sql);
+    }
+
+    @Test
     void sqlServerCrossApplyDoesNotTriggerTheRowMultiplicationRule() {
         var analyzer = JdbcDialects.analyzerFor("sqlserver",
             QueryInspectors.configured(Configuration.defaults(), () -> fail("Invalid inspector configuration")));

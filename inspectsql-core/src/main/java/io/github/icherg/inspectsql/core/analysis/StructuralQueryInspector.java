@@ -107,7 +107,7 @@ public final class StructuralQueryInspector implements QueryInspector {
             protected Void defaultResult() {
                 return null;
             }
-        }.accept(statement);
+        }.walk(statement);
         return findings;
     }
 

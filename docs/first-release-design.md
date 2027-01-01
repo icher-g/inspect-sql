@@ -55,7 +55,7 @@ execution observation must survive unsupported SQL, including DDL.
 Core must not depend on Spring, a JDBC driver, or a logging implementation.
 Add dependency versions when used and manage them in the parent. Analysis and
 collector APIs use SQM statements. Reports expose InspectSQL's own data model.
-The analyzer uses the parser, renderer, model, and JSON APIs from SQM 0.5.1.
+The analyzer uses the parser, renderer, model, and JSON APIs from SQM 0.5.2.
 
 ## Data flow and contracts
 
@@ -148,17 +148,17 @@ fingerprint version if the identity encoding changes.
 Normalization replaces inline SQL literals with `?` and groups them with existing
 JDBC `?` markers in the same positions. Unhinted statements use `v1`. Statements
 with hints use `v2`, which retains hint arguments in the model and fingerprint.
-The retained SQM tree distinguishes `$1` from
-`$2`, regardless of how the SQM renderer displays them. SQM decides which input
-its dialect supports. Record gaps in SQM, for example [PostgreSQL hint comments](https://github.com/icher-g/sqm/issues/521).
+The retained SQM tree distinguishes `$1` from `$2`. The JDBC report renderer
+uses SQM's PostgreSQL ordinal renderer to display those ordinals. SQM parses
+PostgreSQL `pg_hint_plan` hints on `SELECT` statements.
 The analyzer returns a reason without SQL or exception text when SQM cannot
 parse or normalize the statement.
 
 Keep the normalized SQM statement with its catalog ID. Render that tree with SQM
-on demand. The parameterized view can render hints in the selected dialect,
-remove them from a copy of the tree, or mark each removed hint with a
-`/* hint removed */` comment at its statement or table reference. The last
-option is the default. If rendering fails, keep the available catalog data.
+on demand. The parameterized view uses SQM's hint-rendering hooks to render
+native hints, omit them, or mark each removed hint with a `/* hint removed */`
+comment at its statement or table reference. The last option is the default.
+If rendering fails, keep the available catalog data.
 Normalized SQL can still reveal identifiers. Configured capture limits apply
 before the analyzer runs.
 

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.sqm.core.*;
+import io.sqm.core.transform.RecursiveNodeTransformer;
 import io.sqm.core.utils.HashUtils;
 import io.sqm.json.SqmJsonMixins;
 import io.sqm.parser.spi.ParseContext;
@@ -24,7 +25,7 @@ public final class QueryAnalyzer implements SqlAnalyzer {
     private static final String FINGERPRINT_VERSION = "v1";
     private static final String HINTED_FINGERPRINT_VERSION = "v2";
     // Bump when the implementation of query analysis changes.
-    private static final String ANALYSIS_REVISION = "2";
+    private static final String ANALYSIS_REVISION = "3";
     private static final ObjectWriter FINGERPRINT_WRITER =
         SqmJsonMixins.configure(JsonMapper.builder()
                 .addModule(new Jdk8Module())
@@ -178,7 +179,7 @@ public final class QueryAnalyzer implements SqlAnalyzer {
         }
     }
 
-    private static final class PlaceholderTransformer extends TableAliasPreservingTransformer {
+    private static final class PlaceholderTransformer extends RecursiveNodeTransformer {
         private boolean hasHints;
 
         @Override
