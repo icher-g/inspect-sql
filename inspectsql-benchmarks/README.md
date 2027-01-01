@@ -59,7 +59,7 @@ java -jar inspectsql-benchmarks/target/benchmarks.jar JdbcBenchmark -p "driverPa
 
 ## After the result-set lookup change
 
-The wrapper now indexes result-set objects by weak identity and removes entries through a reference queue when wrappers are collected. The rerun used the same H2, JVM, JMH, and workload settings as the baseline. [Result-set lookup](../inspectsql-jdbc/src/main/java/io/github/icherg/inspectsql/jdbc/ObservedConnection.java)
+The wrapper now indexes result-set objects by weak identity and removes entries through a reference queue when wrappers are collected. The rerun used the same H2, JVM, JMH, and workload settings as the baseline. [Result-set lookup](../inspectsql-jdbc/src/main/java/io/inspectsql/jdbc/ObservedConnection.java)
 
 | Workload | Driver path | JDBC ops/s before → after | Allocated B/op after | p50 µs after | p95 µs after | p99 µs after |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -124,13 +124,13 @@ The cache-enabled throughput comparisons disagreed on the direction of the worke
 
 `PacedJdbcOverload` uses the same H2 workload with four clients, one shared SQL template, bound IDs, and a 256-entry observation queue. Each JVM gets an eight-second warmup and a 30-second measurement. This comparison uses combined targets of 260,000 and 320,000 JDBC operations per second. A client can briefly recover overdue submissions at up to 125% of its assigned rate. The harness records actual submissions per second, slots left unsubmitted at the end of the window, and observation counters. The drop rate divides the monitor's dropped count by actual submissions.
 
-Compile the harness and run it with each saved shaded JAR. Put the freshly compiled harness classes first on the classpath so both builds run identical pacing code. Run in locking, atomic, atomic, locking order with the prepared-template cache enabled and report generation disabled.
+Compile the harness in a checkout that uses the same Java package names as the saved shaded JARs. Put the compiled harness classes first on the classpath so both builds run identical pacing code. The command below uses the current package name. Run in locking, atomic, atomic, locking order with the prepared-template cache enabled and report generation disabled.
 
 ```powershell
 mvn -Pbenchmarks -pl inspectsql-benchmarks -am '-DskipTests' compile
 $classes = 'inspectsql-benchmarks/target/classes'
 $jar = 'path/to/saved-benchmarks.jar'
-java -Xms512m -Xmx512m '-Dinspectsql.report.enabled=false' '-Dinspectsql.observation.max-prepared-cache-entries=256' -cp "$classes;$jar" io.github.icherg.inspectsql.jdbc.PacedJdbcOverload 260000 8 30
+java -Xms512m -Xmx512m '-Dinspectsql.report.enabled=false' '-Dinspectsql.observation.max-prepared-cache-entries=256' -cp "$classes;$jar" io.inspectsql.jdbc.PacedJdbcOverload 260000 8 30
 ```
 
 | Target JDBC ops/s | Run | Build | Actual JDBC ops/s | Processed/s | Dropped / submitted |
@@ -170,7 +170,7 @@ Run from the repository root. The arguments are the total target calls per secon
 ```powershell
 mvn -Pbenchmarks -pl inspectsql-benchmarks -am '-DskipTests' '-Dmaven.jar.forceCreation=true' package
 $jar = 'inspectsql-benchmarks/target/benchmarks.jar'
-java -Xms512m -Xmx512m '-Dinspectsql.report.enabled=false' '-Dinspectsql.observation.queue-capacity=256' '-Dinspectsql.observation.max-prepared-cache-entries=256' -cp $jar io.github.icherg.inspectsql.jdbc.PacedJdbcOverload 40000 6 30
+java -Xms512m -Xmx512m '-Dinspectsql.report.enabled=false' '-Dinspectsql.observation.queue-capacity=256' '-Dinspectsql.observation.max-prepared-cache-entries=256' -cp $jar io.inspectsql.jdbc.PacedJdbcOverload 40000 6 30
 ```
 
 In the `PACED` output, use `offered / seconds` for the actual submission rate and `dropped / offered` for the drop share. `skipped` counts scheduled calls that the clients never submitted. For a fully processed run, check that `processed` equals `offered` and that both `dropped` and `pending` are zero. `OFFERED_PER_SECOND` shows how the actual load varied within the run.
