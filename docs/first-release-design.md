@@ -22,7 +22,7 @@ replays a SQL workload and uses the driver's automatic reporting.
 
 ## Scope and decisions
 
-- Java 21, Maven, and package prefix `io.github.icherg.inspectsql`.
+- Java 21, Maven, and package prefix `io.inspectsql`.
 - PostgreSQL is the first tested dialect; support is defined by tested SQL and
   driver versions rather than by a blanket SQM compatibility claim.
 - JDBC driver discovery and opt-in through the `jdbc:inspectsql:` URL prefix.
@@ -376,7 +376,7 @@ pattern under its analysis revision. Newly discovered findings and analysis fail
 may become event kinds later if there is a use case for alerting on them.
 
 Optional SLF4J logging emits a WARN record through
-`io.github.icherg.inspectsql.events`. Records identify the driver runtime,
+`inspectsql.events`. Records identify the driver runtime,
 source, and full retained pattern ID, with elapsed nanoseconds and a validated
 SQLState when available. A failed call uses `execution_failure`, including
 when it also meets the slow threshold. A missing pattern ID carries a reason
@@ -397,7 +397,7 @@ controls the log file, routing, and rotation through its logging backend.
 Keep the native JDBC driver on the runtime classpath, add `inspectsql-jdbc`,
 and set the application's JDBC URL to `jdbc:inspectsql:<subprotocol>:...`.
 If the connection pool requires an explicit driver class, set it to
-`io.github.icherg.inspectsql.jdbc.InspectSqlDriver`.
+`io.inspectsql.jdbc.InspectSqlDriver`.
 The driver starts observation and automatic reporting on the first observed
 connection. Changing the JDBC URL and deployment settings is sufficient for
 an existing application that uses a JDBC URL.

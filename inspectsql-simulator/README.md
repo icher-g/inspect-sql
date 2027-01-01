@@ -42,7 +42,7 @@ Find `INFORMATION_SCHEMA.TABLES` in the relation inventory.
 ## See notable execution warnings
 
 The simulator enables notable-event logging by default. Its bundled Log4j 2
-configuration writes `WARN` records from `io.github.icherg.inspectsql.events`
+configuration writes `WARN` records from `inspectsql.events`
 to standard error. The integer conversion failure in each pass produces
 `event=execution_failure` warnings. Copy the full `query` value from a warning
 into the HTML report's pattern search to find the query and its statistics.
@@ -106,7 +106,7 @@ In an existing application, put `inspectsql-jdbc` alongside the native JDBC
 driver and change the connection pool or application URL from
 `jdbc:<subprotocol>:...` to `jdbc:inspectsql:<subprotocol>:...`. If the pool
 requires an explicit driver class, use
-`io.github.icherg.inspectsql.jdbc.InspectSqlDriver`. The subprotocol selects the
+`io.inspectsql.jdbc.InspectSqlDriver`. The subprotocol selects the
 matching SQM profile or ANSI fallback. Direct vendor DataSource construction
 requires separate wiring.
 

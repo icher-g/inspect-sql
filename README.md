@@ -23,7 +23,7 @@ cumulative statistics and the events still retained when it was taken.
 ## Correlate application logs with reports
 
 Set `-Dinspectsql.events.log.enabled=true` to send slow and failed execution
-records to the `io.github.icherg.inspectsql.events` SLF4J logger at WARN. Use
+records to the `inspectsql.events` SLF4J logger at WARN. Use
 your application's SLF4J provider to route the records. Set
 `-Dinspectsql.events.log.max-per-minute=20` to change the default limit of 10
 records per rolling minute across all sources in one driver runtime. Event
@@ -56,7 +56,7 @@ if (analysis instanceof QueryAnalysis.Available available) {
 }
 ```
 
-InspectSQL types are in `io.github.icherg.inspectsql.core.analysis`. Include the
+InspectSQL types are in `io.inspectsql.core.analysis`. Include the
 SQM parser and renderer artifacts for the dialect you supply. See the
 [analysis contract](docs/first-release-design.md#analysis-and-identity) for
 normalization rules and availability limits.
@@ -94,7 +94,7 @@ var inspectors = QueryInspectors.configured(configuration, () -> System.err.prin
 var analyzer = new QueryAnalyzer(profile, parsers, inspectors);
 ```
 
-Import `Configuration` from `io.github.icherg.inspectsql.core.configuration`.
+Import `Configuration` from `io.inspectsql.core.configuration`.
 You can also pass an explicit list of inspectors to `QueryAnalyzer`.
 The two-argument constructor runs parsing and normalization with an empty list.
 
@@ -130,7 +130,7 @@ try (var output = Files.newOutputStream(Path.of("inspectsql.html"))) {
 ```
 
 `QueryReport`, `InspectWriter`, and the three report writers are in
-`io.github.icherg.inspectsql.core.report`. Each writer takes a caller-owned
+`io.inspectsql.core.report`. Each writer takes a caller-owned
 `OutputStream` and one or more reports through `write(output, reports...)`.
 The writer streams one UTF-8 document and leaves the stream open.
 Report and snapshot records mark fields that can be absent with `@Nullable`.
@@ -275,7 +275,7 @@ database credentials. [Hibernate modules](https://hibernate.org/orm/releases/6.6
 
 ```properties
 hibernate.connection.url=jdbc:inspectsql:postgresql://localhost:5432/app
-hibernate.connection.driver_class=io.github.icherg.inspectsql.jdbc.InspectSqlDriver
+hibernate.connection.driver_class=io.inspectsql.jdbc.InspectSqlDriver
 hibernate.hikari.maximumPoolSize=10
 ```
 
